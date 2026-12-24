@@ -35,11 +35,11 @@
   },
   "hooks": {
     "PreToolUse": [
-      { "matcher": "Edit|Write|MultiEdit", "hooks": [ { "type": "command", "command": "python3 __TARGET__/hooks/protected-branch-edit-guard.py" } ] },
+      { "matcher": "Edit|Write|MultiEdit", "hooks": [ { "type": "command", "command": "PATH=/opt/homebrew/bin:/usr/bin:$PATH python3 __TARGET__/hooks/protected-branch-edit-guard.py" } ] },
       { "matcher": "Bash", "hooks": [
-        { "type": "command", "command": "python3 __TARGET__/hooks/git-destructive-blocker.py" },
-        { "type": "command", "command": "python3 __TARGET__/hooks/pr-base-checker.py" },
-        { "type": "command", "command": "python3 __TARGET__/hooks/commit-msg-convention.py" }
+        { "type": "command", "command": "PATH=/opt/homebrew/bin:/usr/bin:$PATH python3 __TARGET__/hooks/git-destructive-blocker.py" },
+        { "type": "command", "command": "PATH=/opt/homebrew/bin:/usr/bin:$PATH python3 __TARGET__/hooks/pr-base-checker.py" },
+        { "type": "command", "command": "PATH=/opt/homebrew/bin:/usr/bin:$PATH python3 __TARGET__/hooks/commit-msg-convention.py" }
       ] }
     ]
   },
