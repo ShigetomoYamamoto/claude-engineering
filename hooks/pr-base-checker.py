@@ -93,8 +93,8 @@ try:
         pos = m.end() + len(seg)
     if not all(per_call):
         # --base 指定なしの呼び出しがある（デフォルトブランチに向く可能性）
-        print('⚠️  gh pr create に --base が指定されていません。')
-        print('明示的に --base develop を指定してください。')
+        print('⚠️  gh pr create に --base が指定されていません。', file=sys.stderr)
+        print('明示的に --base develop を指定してください。', file=sys.stderr)
         sys.exit(2)
     bases = [b for call in per_call for b in call]
 
@@ -105,9 +105,9 @@ try:
     bad = [b for b in bases
            if b not in allowed and not (marker and b in VIBING_ALLOWED_BASES)]
     if bad:
-        print(f'🔴 PR の base が "{bad[0]}" になっています。base は "develop" のみ許可されます。')
-        print('main / master への PR は禁止です（vibing は所定のマーカー付きのみ例外）。')
-        print('この base が必要な場合は、作業を止めて本人に確認してください。')
+        print(f'🔴 PR の base が "{bad[0]}" になっています。base は "develop" のみ許可されます。', file=sys.stderr)
+        print('main / master への PR は禁止です（vibing は所定のマーカー付きのみ例外）。', file=sys.stderr)
+        print('この base が必要な場合は、作業を止めて本人に確認してください。', file=sys.stderr)
         sys.exit(2)
     sys.exit(0)
 

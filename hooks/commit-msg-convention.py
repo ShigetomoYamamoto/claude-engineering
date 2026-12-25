@@ -73,11 +73,11 @@ try:
     if EXEMPT_PREFIX_RE.match(subject) or SUBJECT_RE.match(subject):
         sys.exit(0)
 
-    print(f'🔴 コミットメッセージが Conventional Commits 形式ではありません。')
-    print(f'  件名: {subject}')
-    print('  形式: <type>: <日本語の説明>  （例: "fix: ログイン時の null 参照を修正"）')
-    print(f'  type: {", ".join(TYPES)}')
-    print('  詳細は .claude/skills/git-workflow/SKILL.md を参照。')
+    print(f'🔴 コミットメッセージが Conventional Commits 形式ではありません。', file=sys.stderr)
+    print(f'  件名: {subject}', file=sys.stderr)
+    print('  形式: <type>: <日本語の説明>  （例: "fix: ログイン時の null 参照を修正"）', file=sys.stderr)
+    print(f'  type: {", ".join(TYPES)}', file=sys.stderr)
+    print('  詳細は .claude/skills/git-workflow/SKILL.md を参照。', file=sys.stderr)
     sys.exit(2)
 
 except SystemExit:

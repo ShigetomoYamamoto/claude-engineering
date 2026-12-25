@@ -220,8 +220,8 @@ try:
     # git ネイティブ hook の迂回経路 (CLAUDECODE の改変は git を含まないコマンドでも対象)
     reason = bypass_reason(cmd)
     if reason:
-        print(f'🔴 git hook を迂回する操作です: {reason}')
-        print('保護ブランチへの commit/push 制限が無効になるため禁止です。必要なら本人が手動で実行してください。')
+        print(f'🔴 git hook を迂回する操作です: {reason}', file=sys.stderr)
+        print('保護ブランチへの commit/push 制限が無効になるため禁止です。必要なら本人が手動で実行してください。', file=sys.stderr)
         sys.exit(2)
 
     if 'git' not in cmd:
@@ -234,10 +234,10 @@ try:
     if is_git_invocation(cmd, 'commit'):
         branch = current_branch(cmd)
         if branch in PROTECTED:
-            print(f'🔴 保護されたブランチ "{branch}" 上でコミットしようとしました。')
-            print('作業ブランチを作成してから作業してください。')
-            print('  /create-branch を使用するか:')
-            print('  git checkout -b <prefix>/<summary>_YYYYMMDD')
+            print(f'🔴 保護されたブランチ "{branch}" 上でコミットしようとしました。', file=sys.stderr)
+            print('作業ブランチを作成してから作業してください。', file=sys.stderr)
+            print('  /create-branch を使用するか:', file=sys.stderr)
+            print('  git checkout -b <prefix>/<summary>_YYYYMMDD', file=sys.stderr)
             sys.exit(2)
 
     # git push (non-force)
@@ -268,21 +268,21 @@ try:
                     if not t:
                         continue
                 if not SAFE_REF.match(t):
-                    print('🔴 削除対象の ref 名を解決できません（展開・特殊文字を含む push --delete）。')
-                    print('保護ブランチ削除の取りこぼしを防ぐため、手動で確認してから実行してください。')
+                    print('🔴 削除対象の ref 名を解決できません（展開・特殊文字を含む push --delete）。', file=sys.stderr)
+                    print('保護ブランチ削除の取りこぼしを防ぐため、手動で確認してから実行してください。', file=sys.stderr)
                     sys.exit(2)
                 targets.append(t)
             if any(_is_protected_ref(t) for t in targets):
-                print('🔴 保護されたブランチを削除しようとしました。')
-                print('保護ブランチ（main / master / develop 等）の削除は禁止です。')
+                print('🔴 保護されたブランチを削除しようとしました。', file=sys.stderr)
+                print('保護ブランチ（main / master / develop 等）の削除は禁止です。', file=sys.stderr)
                 sys.exit(2)
             sys.exit(0)  # 非保護ブランチの削除は許可（現在ブランチに依存しない）
         # 非削除の push: 保護ブランチ上からの直接 push を禁止する
         branch = current_branch(cmd)
         if branch in PROTECTED:
-            print(f'🔴 保護されたブランチ "{branch}" から直接 push しようとしました。')
-            print('作業ブランチから PR を作成してください。')
-            print('  /create-branch → 実装 → /create-pr の手順で進めてください。')
+            print(f'🔴 保護されたブランチ "{branch}" から直接 push しようとしました。', file=sys.stderr)
+            print('作業ブランチから PR を作成してください。', file=sys.stderr)
+            print('  /create-branch → 実装 → /create-pr の手順で進めてください。', file=sys.stderr)
             sys.exit(2)
 
     # git push --force / --force-with-lease to protected branch
@@ -291,13 +291,13 @@ try:
         # 現在ブランチが保護対象なら、コマンドに名前が無くても (-f / HEAD 等) 保護ブランチを push することになる。fail-closed で止める
         branch = current_branch(cmd)
         if branch in PROTECTED:
-            print(f'🔴 保護されたブランチ "{branch}" から force push しようとしました。')
-            print('作業ブランチから PR を作成してください。')
+            print(f'🔴 保護されたブランチ "{branch}" から force push しようとしました。', file=sys.stderr)
+            print('作業ブランチから PR を作成してください。', file=sys.stderr)
             sys.exit(2)
         for b in PROTECTED:
             if re.search(rf'\b{b}\b', cmd):
-                print(f'🔴 git push --force を {b} ブランチに対して実行しようとしました。')
-                print('保護されたブランチへの force push は禁止です。')
+                print(f'🔴 git push --force を {b} ブランチに対して実行しようとしました。', file=sys.stderr)
+                print('保護されたブランチへの force push は禁止です。', file=sys.stderr)
                 sys.exit(2)
 
     # git reset --hard with unpushed commits
@@ -309,22 +309,22 @@ try:
             )
             if r.returncode == 0 and r.stdout.strip():
                 count = len(r.stdout.strip().split('\n'))
-                print(f'🔴 未プッシュのコミットが {count} 件あります。git reset --hard で失われます。')
-                print(f'未プッシュコミット:\n{r.stdout}')
+                print(f'🔴 未プッシュのコミットが {count} 件あります。git reset --hard で失われます。', file=sys.stderr)
+                print(f'未プッシュコミット:\n{r.stdout}', file=sys.stderr)
                 sys.exit(2)
         except Exception:
             pass
 
     # git clean -fd / -df / etc
     if re.search(r'\bgit\s+clean\s+.*-[a-z]*f[a-z]*d|--force.*-d|-d.*--force', cmd):
-        print('🔴 git clean -fd は未追跡ファイル・ディレクトリを完全削除します。')
-        print('意図したものか確認してから手動で実行してください。')
+        print('🔴 git clean -fd は未追跡ファイル・ディレクトリを完全削除します。', file=sys.stderr)
+        print('意図したものか確認してから手動で実行してください。', file=sys.stderr)
         sys.exit(2)
 
     # git checkout . / git restore . (uncommitted changes wipe)
     if re.search(r'\bgit\s+(checkout|restore)\s+\.\s*$', cmd):
-        print('🔴 git checkout . / git restore . は未コミットの変更をすべて破棄します。')
-        print('意図したものか確認してから手動で実行してください。')
+        print('🔴 git checkout . / git restore . は未コミットの変更をすべて破棄します。', file=sys.stderr)
+        print('意図したものか確認してから手動で実行してください。', file=sys.stderr)
         sys.exit(2)
 
 except SystemExit:

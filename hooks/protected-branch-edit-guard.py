@@ -69,9 +69,9 @@ if current not in ALWAYS_PROTECTED:
     except Exception:
         sys.exit(0)
 
-print(f'🔴 保護されたブランチ "{current}" 上でファイルを編集しようとしています。')
-print(f'  対象ファイル: {file_path}')
-print('作業ブランチを作成してから実装を開始してください。')
-print('  /create-branch を使用するか:')
-print('  git checkout -b <prefix>/<summary>_YYYYMMDD')
+print(f'🔴 保護されたブランチ "{current}" 上でファイルを編集しようとしています。', file=sys.stderr)
+print(f'  対象ファイル: {file_path}', file=sys.stderr)
+print('作業ブランチを作成してから実装を開始してください。', file=sys.stderr)
+print('  /create-branch を使用するか:', file=sys.stderr)
+print('  git checkout -b <prefix>/<summary>_YYYYMMDD', file=sys.stderr)
 sys.exit(2)
