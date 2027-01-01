@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """stdlib-only unittest suite for settings-fragment.json.
 
-Guards the permissions-hardening of ``permissions.allow`` (and that ``permissions.deny`` stays empty):
+Guards the permissions-hardening of ``permissions.allow`` (and the exact ``permissions.deny``):
 the pack grants only the git / gh operations it really uses, never a blanket
 ``Bash(git *)`` and the like. curl is never granted: any wildcard curl allow rule can
 be widened by a later flag (a second ``-o``, ``-D``, ``--trace``, ``--output-dir``) or by
-shell expansion in the URL, so the deploy-runner verification curls go through the normal
-prompt / classifier. The pack ships no ``permissions.deny``: branch protection is git's own
-hooks, and the Claude-side hook only blocks disabling them, so a blanket curl ban is out of
+shell expansion in the URL, so the release verification curls go through the normal
+prompt / classifier. Branch protection is git's own hooks, and ``permissions.deny`` only stops
+skipping them (``--no-verify`` / ``git commit -n``), so a blanket curl ban is out of
 policy; ``install.py`` lists the withdrawn deny entries in ``retired_deny`` so ``update``
-removes them from projects. Policy and rationale: README section
+removes them from projects. The pack ships no Claude hooks. Policy and rationale: README section
 "権限 (`permissions.allow`) の方針".
 
 Caveat: argument patterns are fragile and are not a security boundary. The
@@ -34,10 +34,93 @@ import fnmatch
 import json
 import os
 import re
+import sys
 import unittest
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir))
 FRAGMENT_PATH = os.path.join(_REPO_ROOT, "settings-fragment.json")
+if _REPO_ROOT not in sys.path:  # `import install` when run as a script
+    sys.path.insert(0, _REPO_ROOT)
+
+# allow entries withdrawn because their destructive forms (branch -D, checkout --, restore,
+# worktree remove --force, push --force / --delete) would run unprompted.
+RETIRED_WIDE_ENTRIES = (
+    "Bash(git branch *)",
+    "Bash(git checkout *)",
+    "Bash(git switch *)",
+    "Bash(git restore *)",
+    "Bash(git worktree *)",
+    "Bash(git push origin *)",
+    "Bash(git push -u origin *)",
+)
+
+EXPECTED_ASK = ["Bash(gh pr merge *)"]
+
+RETIRED_PLUGINS = ("github@claude-plugins-official", "pr-review-toolkit@claude-plugins-official")
+
+# Every allow / deny rule any release of settings-fragment.json ever shipped, taken from git history and
+# kept as a fixed list. Each must be current or retired, or `update` leaves it in projects for good.
+EVER_SHIPPED_ALLOW = (
+    "Bash(claude *)",
+    "Bash(curl *)",
+    "Bash(curl -sS --head --max-time * -o /dev/null -w *)",
+    "Bash(curl -sS --max-time * -o * -w *)",
+    "Bash(curl -sS --max-time * -o /tmp/* -w *)",
+    "Bash(gh *)",
+    "Bash(gh issue list *)",
+    "Bash(gh issue view *)",
+    "Bash(gh pr checks *)",
+    "Bash(gh pr create *)",
+    "Bash(gh pr diff *)",
+    "Bash(gh pr list *)",
+    "Bash(gh pr view *)",
+    "Bash(gh run list *)",
+    "Bash(gh run view *)",
+    "Bash(gh run watch *)",
+    "Bash(git *)",
+    "Bash(git add *)",
+    "Bash(git branch *)",
+    "Bash(git checkout *)",
+    "Bash(git commit *)",
+    "Bash(git diff *)",
+    "Bash(git fetch origin *)",
+    "Bash(git fetch)",
+    "Bash(git log *)",
+    "Bash(git ls-files *)",
+    "Bash(git pull origin *)",
+    "Bash(git pull)",
+    "Bash(git push -u origin *)",
+    "Bash(git push origin *)",
+    "Bash(git push)",
+    "Bash(git restore *)",
+    "Bash(git rev-parse *)",
+    "Bash(git show *)",
+    "Bash(git status *)",
+    "Bash(git switch *)",
+    "Bash(git worktree *)",
+)
+
+EVER_SHIPPED_DENY = (
+    "Bash(curl * --config*)",
+    "Bash(curl * --data*)",
+    "Bash(curl * --form*)",
+    "Bash(curl * --json*)",
+    "Bash(curl * --request*)",
+    "Bash(curl * --upload-file*)",
+    "Bash(curl * -F*)",
+    "Bash(curl * -K*)",
+    "Bash(curl * -T*)",
+    "Bash(curl * -X*)",
+    "Bash(curl * -d*)",
+    "Bash(curl *$(*)",
+    "Bash(curl *$(*)*)",
+    "Bash(curl *..*)",
+    "Bash(curl *@*)",
+    "Bash(curl *`*)",
+)
+
+# blanket grants of the first release, narrowed without ever being retired until now
+RETIRED_BLANKET_ENTRIES = ("Bash(git *)", "Bash(gh *)", "Bash(claude *)", "Bash(curl *)")
 
 # curl allow entries this pack shipped earlier and withdrew. They must stay out of
 # permissions.allow, and install.py must list them in retired_allow so `update` removes
@@ -45,6 +128,7 @@ FRAGMENT_PATH = os.path.join(_REPO_ROOT, "settings-fragment.json")
 RETIRED_CURL_ENTRIES = (
     "Bash(curl -sS --max-time * -o * -w *)",
     "Bash(curl -sS --head --max-time * -o /dev/null -w *)",
+    "Bash(curl -sS --max-time * -o /tmp/* -w *)",
 )
 
 # curl deny entries this pack shipped earlier and withdrew (the last one is the unbalanced
@@ -57,11 +141,10 @@ RETIRED_CURL_DENY_ENTRIES = (
     "Bash(curl *$(*)", "Bash(curl *$(*)*)", "Bash(curl *`*)", "Bash(curl *..*)",
 )
 
-# The documented deploy-runner commands (agents/deploy-runner.md, verification step)
-# with the placeholders filled in. They are no longer pre-approved (no allow rule may match
+# The release verification commands (skills/release/) with the placeholders filled in. They are no longer pre-approved (no allow rule may match
 # them): they run after the normal prompt / classifier.
-# Mirrored here on purpose rather than read from that file.
-DEPLOY_RUNNER_CURL_COMMANDS = (
+# Mirrored here on purpose rather than read from those files.
+RELEASE_CURL_COMMANDS = (
     "curl -sS --max-time 10 -o /tmp/body.txt -w '%{http_code}' https://example.invalid/health",
     "curl -sS --head --max-time 5 -o /dev/null -w '%{http_code} %{content_type}' https://example.invalid/app.js",
 )
@@ -75,24 +158,17 @@ EXPECTED_ALLOW = frozenset(
         "Bash(git diff *)",
         "Bash(git log *)",
         "Bash(git show *)",
-        "Bash(git branch *)",
         "Bash(git rev-parse *)",
         "Bash(git ls-files *)",
-        # git: local working-tree / branch operations
+        # git: local add / commit
         "Bash(git add *)",
         "Bash(git commit *)",
-        "Bash(git checkout *)",
-        "Bash(git switch *)",
-        "Bash(git restore *)",
-        "Bash(git worktree *)",
         # git: remote operations, bare or anchored on `origin` only
         "Bash(git fetch)",
         "Bash(git fetch origin *)",
         "Bash(git pull)",
         "Bash(git pull origin *)",
         "Bash(git push)",
-        "Bash(git push origin *)",
-        "Bash(git push -u origin *)",
         # gh: PR / issue / run, read-mostly plus `pr create`
         "Bash(gh pr create *)",
         "Bash(gh pr view *)",
@@ -107,8 +183,15 @@ EXPECTED_ALLOW = frozenset(
     }
 )
 
-# CHANGE DETECTOR for permissions.deny -- the pack ships none (see the module docstring).
-EXPECTED_DENY = frozenset()
+# CHANGE DETECTOR for permissions.deny: the two spellings that skip git's own guard hooks.
+# git accepts `--no-verify` shortened down to `--no-veri`; anything shorter it refuses as ambiguous.
+# The others are options that turn an allowed read into a write (--output) or start a program (--upload-pack,
+# which git accepts shortened down to --upl).
+EXPECTED_DENY = frozenset({
+    "Bash(git *--no-veri*)", "Bash(git commit -n*)",
+    "Bash(git diff *--output*)", "Bash(git log *--output*)", "Bash(git show *--output*)",
+    "Bash(git fetch *--upl*)", "Bash(git pull *--upl*)",
+})
 
 BLANKET_FORMS = frozenset(
     {
@@ -321,6 +404,13 @@ def remote_anchor_violations(allow):
     return out
 
 
+def withdrawn_violations(allow):
+    """The withdrawn wide grants stay out, and nothing may pre-approve a PR merge."""
+    out = [f"{e!r} was withdrawn" for e in allow if e in RETIRED_WIDE_ENTRIES]
+    out += [f"{e!r} pre-approves `gh pr merge`" for e in allow if rule_matches(e, "gh pr merge 1")]
+    return out
+
+
 def _load_fragment():
     def no_duplicate_keys(pairs):
         keys = [k for k, _ in pairs]
@@ -417,11 +507,40 @@ class TestAllowInvariants(FragmentTestBase):
             forbidden_subcommand_violations(self.allow), "forbidden subcommand granted"
         )
 
+    def test_withdrawn_and_merge_grants_absent(self):
+        self.assertNoViolations(withdrawn_violations(self.allow), "withdrawn grant present")
+
     def test_remote_operations_bare_or_origin_anchored(self):
         self.assertNoViolations(
             remote_anchor_violations(self.allow), "unanchored remote operation granted"
         )
 
+
+
+class TestAskAndPlugins(FragmentTestBase):
+    def test_ask_is_exactly_pr_merge(self):
+        self.assertEqual(EXPECTED_ASK, self.fragment["permissions"]["ask"])
+
+    def test_retired_plugins_are_not_shipped_and_are_listed_for_removal(self):
+        import install
+        for name in RETIRED_PLUGINS:
+            self.assertNotIn(name, self.fragment["enabledPlugins"])
+        self.assertEqual(sorted(RETIRED_PLUGINS), sorted(install.PACK.retired_plugins))
+        self.assertNotIn("extraKnownMarketplaces", self.fragment)
+
+    def test_managed_paths_are_what_still_ships(self):
+        import install
+        self.assertEqual(["agents", "rules", "skills", "templates"], sorted(install.PACK.managed_paths))
+
+
+class TestNothingShippedIsForgotten(FragmentTestBase):
+    def test_every_rule_ever_shipped_is_current_or_retired(self):
+        import install
+        for ever, current, retired in (
+            (EVER_SHIPPED_ALLOW, self.allow, install.PACK.retired_allow),
+            (EVER_SHIPPED_DENY, self.deny, install.PACK.retired_deny),
+        ):
+            self.assertEqual([], [r for r in ever if r not in current and r not in retired])
 
 
 class TestCurlPatterns(FragmentTestBase):
@@ -432,7 +551,7 @@ class TestCurlPatterns(FragmentTestBase):
     """
 
     def test_no_allow_rule_matches_any_curl_command(self):
-        for command in DEPLOY_RUNNER_CURL_COMMANDS + (
+        for command in RELEASE_CURL_COMMANDS + (
             "curl https://example.invalid/",
             "curl -sS --max-time 10 -o ~/.zshrc -w '%{http_code}' https://example.invalid/",
             "curl -sS --max-time 10 -o /tmp/b -o ~/.zshrc -w x https://example.invalid/",
@@ -445,12 +564,14 @@ class TestCurlPatterns(FragmentTestBase):
         for entry in RETIRED_CURL_ENTRIES:
             with self.subTest(entry=entry):
                 self.assertNotIn(entry, self.allow)
-        self.assertEqual(set(RETIRED_CURL_ENTRIES), set(install.PACK.retired_allow))
+        self.assertEqual(
+            sorted(RETIRED_CURL_ENTRIES + RETIRED_WIDE_ENTRIES + RETIRED_BLANKET_ENTRIES),
+            sorted(install.PACK.retired_allow))
 
     def test_no_deny_rule_matches_any_curl_command(self):
         # The pack no longer bans any curl form: legitimate uses (-X POST, -H "Authorization: ...",
         # $(...) in a header) run after the normal prompt / classifier.
-        for command in DEPLOY_RUNNER_CURL_COMMANDS + (
+        for command in RELEASE_CURL_COMMANDS + (
             "curl -X POST -H 'Authorization: Bearer $(gh auth token)' https://api.example.invalid/",
             "curl -sS -d @payload.json https://example.invalid/",
         ):
@@ -458,37 +579,51 @@ class TestCurlPatterns(FragmentTestBase):
                 self.assertFalse(any(rule_matches(e, command) for e in self.deny))
 
 
-class TestHooksWiring(FragmentTestBase):
-    """Narrowing `allow` must never drop the hook layer that backs it."""
+class TestNoHooks(FragmentTestBase):
+    """Branch protection is git's own guard plus the deny rules; the pack ships no Claude hooks."""
 
-    EXPECTED_HOOKS = {
-        "Bash": [
-            "git-destructive-blocker.py",
-            "pr-base-checker.py",
-            "commit-msg-convention.py",
-        ],
-        "Edit|Write|MultiEdit": ["protected-branch-edit-guard.py"],
-    }
+    def test_every_accepted_spelling_of_no_verify_is_denied_and_nothing_similar(self):
+        deny = self.fragment["permissions"]["deny"]
+        denied = lambda command: any(rule_matches(entry, command) for entry in deny)  # noqa: E731
+        for flag in ("--no-veri", "--no-verif", "--no-verify"):
+            for command in (f"git push {flag} origin main", f"git push origin main {flag}",
+                            f"git commit -m x {flag}", f"git -C dir push {flag}"):
+                with self.subTest(command=command):
+                    self.assertTrue(denied(command))
+        for command in ("git push --no-tags origin x", "git push --no-thin origin x", "git push --no-verbose origin x",
+                        "git push --no-force-with-lease origin x", "git fetch --no-tags", "git push --verify origin x",
+                        "git commit --amend --no-edit", "git commit --no-verbose -m x", "git merge --no-ff x"):
+            with self.subTest(command=command):
+                self.assertFalse(denied(command))
 
-    def _commands_for(self, matcher):
-        entries = self.fragment["hooks"]["PreToolUse"]
-        cmds = []
-        for entry in entries:
-            if entry.get("matcher") == matcher:
-                for hook in entry.get("hooks", []):
-                    self.assertEqual("command", hook.get("type"), f"{matcher}: hook type")
-                    cmds.append(hook.get("command", ""))
-        return cmds
+    def test_allowed_commands_cannot_write_a_file_or_start_a_program(self):
+        deny = self.fragment["permissions"]["deny"]
+        denied = lambda command: any(rule_matches(entry, command) for entry in deny)  # noqa: E731
+        for command in ("git diff --output=x", "git diff HEAD --output x", "git log -p --output=x", "git show --output=x",
+                        "git fetch origin --upload-pack=x", "git fetch origin --upl=x", "git fetch --upload-pack x origin",
+                        "git pull origin main --upload-pack=x", "git pull origin --uplo x"):
+            with self.subTest(command=command):
+                self.assertTrue(denied(command))
+        for command in ("git diff --stat", "git log --oneline -5", "git show HEAD:a", "git fetch origin main",
+                        "git fetch --unshallow", "git fetch --update-head-ok", "git pull origin main", "git pull --rebase",
+                        "git push -u origin x", "git push --set-upstream origin x"):
+            with self.subTest(command=command):
+                self.assertFalse(denied(command))
 
-    def test_pretooluse_matchers_wire_expected_hooks(self):
-        for matcher, scripts in self.EXPECTED_HOOKS.items():
-            cmds = self._commands_for(matcher)
-            self.assertTrue(cmds, f"PreToolUse matcher {matcher!r} is missing")
-            for script in scripts:
-                self.assertTrue(
-                    any(c.split()[-1].endswith("/hooks/" + script) for c in cmds if c.split()),
-                    f"matcher {matcher!r} no longer runs hooks/{script}; commands: {cmds}",
-                )
+    def test_fragment_ships_no_hooks(self):
+        self.assertNotIn("hooks", self.fragment)
+
+    def test_no_hooks_folder_ships(self):
+        import install
+        self.assertNotIn("hooks", install.PACK.managed_paths)
+        self.assertFalse(os.path.exists(os.path.join(_REPO_ROOT, "hooks")))
+
+    def test_every_hook_ever_shipped_is_listed_as_retired(self):
+        import install
+        self.assertEqual(
+            ["hooks/commit-msg-convention.py", "hooks/git-destructive-blocker.py",
+             "hooks/pr-base-checker.py", "hooks/protected-branch-edit-guard.py"],
+            sorted(install.PACK.retired_hooks))
 
 
 class TestCheckersBite(unittest.TestCase):
@@ -509,7 +644,7 @@ class TestCheckersBite(unittest.TestCase):
     def test_expected_set_is_clean_under_every_checker(self):
         for checker in (
             blanket_violations, tool_violations, curl_violations, shape_violations,
-            forbidden_subcommand_violations, remote_anchor_violations,
+            forbidden_subcommand_violations, remote_anchor_violations, withdrawn_violations,
         ):
             with self.subTest(checker=checker.__name__):
                 self.assertEqual([], checker(self.GOOD))
@@ -527,6 +662,12 @@ class TestCheckersBite(unittest.TestCase):
 
     def test_blanket_flagged(self):
         self.assertFlagged(blanket_violations, sorted(BLANKET_FORMS))
+
+    def test_withdrawn_and_merge_grants_flagged(self):
+        self.assertFlagged(
+            withdrawn_violations,
+            list(RETIRED_WIDE_ENTRIES) + ["Bash(gh pr merge *)", "Bash(gh pr *)", "Bash(gh *)"],
+        )
 
     def test_tools_flagged(self):
         self.assertFlagged(

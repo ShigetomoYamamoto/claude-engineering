@@ -1,6 +1,6 @@
 ---
 name: git-workflow
-description: Git workflow reference for commits, branching, and PRs. Covers Conventional Commits format, branch naming conventions, and PR description templates. Reference only — execution belongs to /create-branch, /create-pr, and /commit-commands:commit.
+description: Git workflow reference for commits, branching, and PRs. Covers Conventional Commits format, branch naming conventions, and PR description templates. Use when committing, naming a work branch, or writing a PR.
 ---
 
 # Git Workflow Reference
@@ -35,7 +35,8 @@ description: Git workflow reference for commits, branching, and PRs. Covers Conv
 
 - description は**日本語**で「何をしたか」を端的に記述（50文字以内目安）
 - 変更の背景や理由が非自明な場合は body に補足する
-- Co-Authored-By 行は追加しない（Claude Code 既定では付与されるため、各マシンの settings で `includeCoAuthoredBy: false` を設定して機械的に無効化する。未設定のマシンでは手動で外す）
+- Co-Authored-By 行は追加しない（Claude Code 既定では付与されるため、各マシンの settings の `attribution` で無効にする。未設定のマシンでは手動で外す）
+- Write the commit message to a file and use `git commit -F <file>` (the deny rule for `--no-verify` also matches an inline message that contains that text)
 
 ### Example
 
@@ -79,29 +80,35 @@ fix: 倉庫番ゲームで岩にキャラが重なる問題を修正
 
 ---
 
-## PR Description Template
+## Pull Request
+
+Base: the repository's default branch on GitHub, so leave `--base` out unless the person names another one.
+
+Write the description in Japanese with these sections, in this order.
 
 ```markdown
-## Summary
-- <変更点1>
-- <変更点2>
-- <変更点3（必要に応じて）>
+## 承認が要る文書の変更
+<要件定義書・基本設計書が変わったか。`bash scripts/check.sh` の出力>
 
-## Test plan
-- [ ] <確認項目1>
-- [ ] <確認項目2>
-- [ ] <確認項目3（必要に応じて）>
+## 変わること
+- <利用者から見て何がどう変わるか、なぜか>
 
-🤖 Generated with [Claude Code](https://claude.com/claude-code)
+## 基準ごとの結果
+| 番号 | 基準 | 結果 | 確かめ方 |
+|---|---|---|---|
+| S1-AC1 | <基準の文> | OK / NG | <テスト名や手順> |
+
+## 動く物の触り方
+1. 起動: <命令>
+2. 開く場所: <URL や画面>
+3. 試すこと: <操作と、期待する結果>
+
+## 確かめられなかったこと
+- <確かめていない点と理由。なければ「なし」>
 ```
 
-### Summary の書き方
-
-- コミット履歴と差分から変更内容を箇条書きで3点程度にまとめる
-- 「何を」「なぜ」変えたかを端的に記述する
-- 技術的な詳細よりもレビュアーが理解しやすい説明を優先する
-
-### Test plan の書き方
-
-- 変更した機能・修正したバグに対して手動確認すべき項目を列挙する
-- 「〜が正しく動作することを確認」という形式で記述する
+- 承認が要る文書の変更: 先頭に置く。変わっていれば、どこがどう変わったかを1〜2行で足し、承認を頼む。
+- 変わること: 差分の一覧ではなく、読む人に分かる言葉で書く。
+- 基準ごとの結果: 基準の番号は文書のものをそのまま使う。実際に動かした結果だけを書く。CI がなければ、そう書く。
+- 動く物の触り方: 人はコードを見ない。この手順だけで試せるように書く。
+- 確かめられなかったこと: 隠さず書く。

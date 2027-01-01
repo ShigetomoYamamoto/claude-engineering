@@ -1,0 +1,18 @@
+# PR ごとに scripts/check.sh を回す。.github/workflows/check.yml に置く。
+name: check
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # 元のブランチと比べるため、履歴を全部取る
+      # ここに、言語と依存の準備を書く（例: actions/setup-node と npm ci）
+      - run: bash scripts/check.sh
+        env:
+          BASE_REF: origin/${{ github.base_ref }}

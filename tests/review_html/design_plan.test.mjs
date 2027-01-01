@@ -51,7 +51,7 @@ test('design: example renders; ids are addresses; Japanese sections and verdicts
   }
   const vls = (x) => [...x.matchAll(/<span class="vl">([^<]*)<\/span>/g)].map((m) => m[1]);
   assert.deepEqual(vls(h), ['この設計でよい', '直してほしい', '要件から見直す', '中止する']);
-  assert.ok(h.includes('設計（どう作るか）が正しいかを確認します。この設計で実装の計画に進んでよいかを判断してください。'));
+  assert.ok(h.includes('設計（どう作るか）が正しいかを確認します。この設計で詳細設計と実装に進んでよいかを判断してください。'));
   assert.equal(embedded(h).profile, 'design');
   assert.ok(h.includes('ALTER TABLE rooms'), 'schema code present');
   assert.ok(/<figure class="code" data-lang="sql">/.test(h));
@@ -287,7 +287,7 @@ test('core: PROFILES has design and plan with explanations; exact verdict sets',
   assert.deepEqual(core.PROFILES.design.verdicts.map((v) => v.label), ['この設計でよい', '直してほしい', '要件から見直す', '中止する']);
   assert.deepEqual(core.PROFILES.plan.verdicts.map((v) => v.label), ['この計画でよい', '直してほしい', '中止する']);
   for (const p of ['design', 'plan']) for (const v of core.PROFILES[p].verdicts) assert.ok(typeof v.explain === 'string' && v.explain.length > 0, `${p}/${v.value}`);
-  assert.equal(core.PROFILES.design.verdicts[0].explain, 'チャットで最後の確認をしてから、実装の計画に進みます。');
+  assert.equal(core.PROFILES.design.verdicts[0].explain, 'チャットで最後の確認をしてから、詳細設計と実装に進みます。');
   assert.equal(core.PROFILES.plan.verdicts[0].explain, 'チャットで最後の確認をしてから、実装に進みます。');
 });
 

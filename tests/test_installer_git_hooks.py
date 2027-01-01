@@ -101,7 +101,7 @@ class InstallTest(GitHooksInstallerBase):
         code, out, err = self.run_cli("install")
         self.assertEqual(code, installer.EXIT_OK, out + err)
         self.assertOurHooks()
-        self.assertEqual(out.count("[NEW]"), 1 + 3)  # plan heading for rules/a.md + the three hooks
+        self.assertEqual(out.count("[NEW]"), 1 + 4)  # plan heading for rules/a.md + the four hooks
         self.assertTrue((self.proj / ".claude" / "rules" / "a.md").exists())
 
     def test_git_hooks_dir_is_never_copied_into_dot_claude(self):
@@ -123,7 +123,7 @@ class InstallTest(GitHooksInstallerBase):
         before = {n: (self.hooks / n).stat().st_mtime_ns for n in HOOK_NAMES}
         code, out, err = self.run_cli("update")
         self.assertEqual(code, installer.EXIT_OK, out + err)
-        self.assertEqual(out.count("[UNCHANGED]"), 1 + 3)  # rules/a.md + three hooks
+        self.assertEqual(out.count("[UNCHANGED]"), 1 + 4)  # rules/a.md + four hooks
         self.assertEqual({n: (self.hooks / n).stat().st_mtime_ns for n in HOOK_NAMES}, before)
 
     def test_stale_copy_with_our_marker_is_updated(self):
@@ -133,7 +133,7 @@ class InstallTest(GitHooksInstallerBase):
             (self.hooks / n).chmod(0o755)
         code, out, err = self.run_cli("update")
         self.assertEqual(code, installer.EXIT_OK, out + err)
-        self.assertEqual(out.count("[UPDATE]"), 3)
+        self.assertEqual(out.count("[UPDATE]"), 4)
         self.assertOurHooks()
 
     def test_new_version_of_the_script_replaces_ours(self):
@@ -348,7 +348,7 @@ class RepoResolutionTest(GitHooksInstallerBase):
             self.assertFalse((nested / ".git" / "hooks" / n).exists(), n)
         code, out, err = self.run_cli("verify")
         self.assertEqual(code, 0, out + err)
-        self.assertIn("OK: 3", out)
+        self.assertIn("OK: 4", out)
         self.assertIn(str(self.hooks), out)
         code, out, err = self.run_cli("uninstall")
         self.assertEqual(code, installer.EXIT_OK, out + err)
@@ -375,7 +375,7 @@ class DryRunTest(GitHooksInstallerBase):
         self.assertFalse((self.proj / ".claude").exists())  # git must be probed from the nearest existing ancestor
         code, out, err = self.run_cli("install", "--dry-run")
         self.assertEqual(code, installer.EXIT_OK, out + err)
-        self.assertEqual(out.count("[NEW]"), 1 + 3)
+        self.assertEqual(out.count("[NEW]"), 1 + 4)
         self.assertNotIn("not inside a git repository", out)
         self.assertEqual(self.snapshot(), before)
         self.assertFalse((self.proj / ".claude").exists())
@@ -432,7 +432,7 @@ class UninstallAndVerifyTest(GitHooksInstallerBase):
         outside.write_bytes(GUARD.read_bytes())
         (self.hooks / "pre-push").unlink()
         (self.hooks / "pre-push").symlink_to(outside)
-        (self.hooks / "post-commit").write_bytes(GUARD.read_bytes())  # marker'd, but not one of the three names
+        (self.hooks / "post-commit").write_bytes(GUARD.read_bytes())  # marker'd, but not one of the four names
         self.run_cli("uninstall")
         self.assertTrue((self.hooks / "pre-push").is_symlink())
         self.assertTrue(outside.exists())
@@ -442,7 +442,7 @@ class UninstallAndVerifyTest(GitHooksInstallerBase):
         self.run_cli("install")
         code, out, err = self.run_cli("verify")
         self.assertEqual(code, 0, out + err)
-        self.assertIn("OK: 3", out)
+        self.assertIn("OK: 4", out)
         (self.hooks / "pre-commit").write_bytes(GUARD.read_bytes() + b"# edited\n")
         (self.hooks / "pre-commit").chmod(0o755)
         (self.hooks / "pre-merge-commit").unlink()
@@ -450,7 +450,7 @@ class UninstallAndVerifyTest(GitHooksInstallerBase):
         code, out, err = self.run_cli("verify")
         self.assertEqual(code, 1)
         for block in ("MODIFIED: 1\n  - pre-commit\n", "MISSING: 1\n  - pre-merge-commit\n",
-                      "FOREIGN: 1\n  - pre-push\n", "OK: 0\n"):
+                      "FOREIGN: 1\n  - pre-push\n", "OK: 1\n"):
             self.assertIn(block, out)
 
     def test_verify_warns_loudly_but_exits_0_when_hookspath_is_set_after_install(self):
@@ -483,7 +483,7 @@ class UninstallAndVerifyTest(GitHooksInstallerBase):
 
 
 class BoundaryTest(GitHooksInstallerBase):
-    def test_only_the_three_names_pass_the_boundary_guard(self):
+    def test_only_the_four_names_pass_the_boundary_guard(self):
         hooks = self.hooks
         for name in HOOK_NAMES:
             self.assertEqual(installer.path_within_git_hooks(hooks, name), hooks / name)
@@ -493,7 +493,7 @@ class BoundaryTest(GitHooksInstallerBase):
                 with self.assertRaises(installer.BoundaryViolation):
                     installer.path_within_git_hooks(hooks, bad)
 
-    def test_install_writes_nothing_outside_dot_claude_except_the_three_hooks(self):
+    def test_install_writes_nothing_outside_dot_claude_except_the_four_hooks(self):
         before = self.snapshot()
         for action in ("install", "update", "verify", "uninstall"):
             self.run_cli(action)

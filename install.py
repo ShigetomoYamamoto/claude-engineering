@@ -17,14 +17,44 @@ PACK = Pack(
     name="claude-engineering",
     kind="project",
     repo_root=Path(__file__).resolve().parent,
-    managed_paths=["rules", "commands", "agents", "skills", "hooks", "workflows", "templates", "docs"],
+    # Folders a past release shipped are still cleaned up through the manifest (see installer.py).
+    managed_paths=["rules", "agents", "skills", "templates"],
+    # No Claude hooks ship: branch protection is git's own guard (below) plus two deny rules. These are the
+    # hooks earlier releases shipped; `update` takes their entries out of settings.json.
+    retired_hooks=[
+        "hooks/commit-msg-convention.py",
+        "hooks/git-destructive-blocker.py",
+        "hooks/pr-base-checker.py",
+        "hooks/protected-branch-edit-guard.py",
+    ],
     settings_fragment="settings-fragment.json",
     other_domain_manifests=[".claude-work-agent.manifest.json"],
-    # curl allow rules shipped earlier and now withdrawn (any wildcard curl allow is unsafe; curl goes through
-    # the normal prompt / classifier). `update` removes exactly these from a project's settings.json.
+    # allow rules shipped earlier and now withdrawn. `update` removes exactly these from a project's
+    # settings.json. curl: any wildcard curl allow is unsafe; curl goes through the normal prompt / classifier.
     retired_allow=[
+        # blanket grants of the first release
+        "Bash(git *)",
+        "Bash(gh *)",
+        "Bash(claude *)",
+        "Bash(curl *)",
+        "Bash(curl -sS --max-time * -o /tmp/* -w *)",
         "Bash(curl -sS --max-time * -o * -w *)",
         "Bash(curl -sS --head --max-time * -o /dev/null -w *)",
+        # Withdrawn because their destructive forms (branch -D, checkout --, restore, worktree remove
+        # --force, push --force / --delete) ran without a prompt.
+        "Bash(git branch *)",
+        "Bash(git checkout *)",
+        "Bash(git switch *)",
+        "Bash(git restore *)",
+        "Bash(git worktree *)",
+        "Bash(git push origin *)",
+        "Bash(git push -u origin *)",
+    ],
+    # Plugins shipped earlier and now withdrawn: github (merging through MCP would skip the
+    # `gh pr merge` ask) and pr-review-toolkit (same job as /code-review).
+    retired_plugins=[
+        "github@claude-plugins-official",
+        "pr-review-toolkit@claude-plugins-official",
     ],
     # curl deny rules shipped earlier and now withdrawn (git's own hooks protect branches; the Claude-side
     # hook only blocks disabling them, so a blanket curl ban is out of policy). `update` removes exactly
