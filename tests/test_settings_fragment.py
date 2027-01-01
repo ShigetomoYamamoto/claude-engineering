@@ -185,7 +185,13 @@ EXPECTED_ALLOW = frozenset(
 
 # CHANGE DETECTOR for permissions.deny: the two spellings that skip git's own guard hooks.
 # git accepts `--no-verify` shortened down to `--no-veri`; anything shorter it refuses as ambiguous.
-EXPECTED_DENY = frozenset({"Bash(git *--no-veri*)", "Bash(git commit -n*)"})
+# The others are options that turn an allowed read into a write (--output) or start a program (--upload-pack,
+# which git accepts shortened down to --upl).
+EXPECTED_DENY = frozenset({
+    "Bash(git *--no-veri*)", "Bash(git commit -n*)",
+    "Bash(git diff *--output*)", "Bash(git log *--output*)", "Bash(git show *--output*)",
+    "Bash(git fetch *--upl*)", "Bash(git pull *--upl*)",
+})
 
 BLANKET_FORMS = frozenset(
     {
@@ -587,6 +593,20 @@ class TestNoHooks(FragmentTestBase):
         for command in ("git push --no-tags origin x", "git push --no-thin origin x", "git push --no-verbose origin x",
                         "git push --no-force-with-lease origin x", "git fetch --no-tags", "git push --verify origin x",
                         "git commit --amend --no-edit", "git commit --no-verbose -m x", "git merge --no-ff x"):
+            with self.subTest(command=command):
+                self.assertFalse(denied(command))
+
+    def test_allowed_commands_cannot_write_a_file_or_start_a_program(self):
+        deny = self.fragment["permissions"]["deny"]
+        denied = lambda command: any(rule_matches(entry, command) for entry in deny)  # noqa: E731
+        for command in ("git diff --output=x", "git diff HEAD --output x", "git log -p --output=x", "git show --output=x",
+                        "git fetch origin --upload-pack=x", "git fetch origin --upl=x", "git fetch --upload-pack x origin",
+                        "git pull origin main --upload-pack=x", "git pull origin --uplo x"):
+            with self.subTest(command=command):
+                self.assertTrue(denied(command))
+        for command in ("git diff --stat", "git log --oneline -5", "git show HEAD:a", "git fetch origin main",
+                        "git fetch --unshallow", "git fetch --update-head-ok", "git pull origin main", "git pull --rebase",
+                        "git push -u origin x", "git push --set-upstream origin x"):
             with self.subTest(command=command):
                 self.assertFalse(denied(command))
 

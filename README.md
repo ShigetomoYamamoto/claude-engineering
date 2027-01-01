@@ -93,6 +93,7 @@ claude-eng install
 | 保護ブランチへの commit と push、秘密の情報の commit | git のガード（[`git-hooks/README.md`](./git-hooks/README.md)） |
 | `-n` / `--no-verify` を付けた commit | git のガードが、書き方によらず同じ検査をする。`git … --no-verify`（縮めた形も）と `git commit -n…` は `permissions.deny` も拒否する |
 | `--no-verify` を付けた push（縮めた形も） | `permissions.deny` だけ |
+| 許可した `git diff` `log` `show` でのファイルの書き出し（`--output`）、`git fetch` `pull` での別プログラムの起動（`--upload-pack`、縮めた形も） | `permissions.deny` |
 | `gh pr merge` | `permissions.ask`（必ず人に聞く） |
 | それ以外（force push、`reset --hard`、`clean`、削除など） | Claude Code の auto モードの判断 |
 | 公開、DB の変更、戻し | `/release` の手順の中の確認 |
@@ -105,7 +106,7 @@ git のガードは、`install` と `update` が導入先の git に入れます
 
 - auto モードの判断は AI がするので、いつも止まるとは限りません。
 - 権限の確認を飛ばすモードでは、auto モードの判断と確認は働きません。
-- `permissions.deny` は命令の文字を見ます。別の書き方は通ります。`git commit -an` などは git のガードが受け止めますが、`core.hooksPath` の変更、`CLAUDECODE` を外すこと、文字を崩した `git push --no-verify`（変数に入れるなど）には、ガードも効きません。反対に、`--no-verify` という文字を含むコミットメッセージは止まります。
+- `permissions.deny` は命令の文字を見ます。別の書き方は通ります。`git commit -an` などは git のガードが受け止めますが、`core.hooksPath` の変更、`CLAUDECODE` を外すこと、文字を崩した `git push --no-verify`（変数に入れるなど）には、ガードも効きません。`--output` と `--upload-pack` も、文字を崩すと禁止には当たりません。許可した `git fetch origin …` は、指定のしかたで手元のブランチを確認なしで消せます。反対に、`--no-verify` という文字を含むコミットメッセージは止まります。
 - `permissions.ask` は、`gh api`、別の書き方、MCP からのマージには効きません。そのため `github` プラグインは入れません。
 - 秘密の検査は、決まった名前と形だけを知っています。cherry-pick、rebase、競合の無いマージで作るコミットは見ません。`core.hooksPath` を使うリポジトリ（husky など）では動きません。`-diff` 属性のファイルとバイナリの中の値は見えません。
 - パスワードの代入は、数字を含まない値を通します。

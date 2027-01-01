@@ -30,7 +30,12 @@
     ],
     "deny": [
       "Bash(git *--no-veri*)",
-      "Bash(git commit -n*)"
+      "Bash(git commit -n*)",
+      "Bash(git diff *--output*)",
+      "Bash(git log *--output*)",
+      "Bash(git show *--output*)",
+      "Bash(git fetch *--upl*)",
+      "Bash(git pull *--upl*)"
     ]
   },
   "enabledPlugins": {

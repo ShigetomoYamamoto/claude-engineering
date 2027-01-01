@@ -635,9 +635,8 @@ class RetiredDenyTest(InstallerTestBase):
         deny = merged["permissions"]["deny"]
         for entry in [*retired, unbalanced]:
             self.assertNotIn(entry, deny)
-        # user-added entries stay first; the pack's two denies are added after them
-        self.assertEqual(deny, ["Bash(rm -rf /*)", "Bash(curl * -o*)",
-                                "Bash(git *--no-veri*)", "Bash(git commit -n*)"])
+        # user-added entries stay first; the pack's own denies are added after them
+        self.assertEqual(deny, ["Bash(rm -rf /*)", "Bash(curl * -o*)", *fragment["permissions"]["deny"]])
         self.assertEqual(len(retired), 15)
 
     def test_update_cli_with_real_fragment_removes_retired_curl_denies(self):
@@ -653,7 +652,8 @@ class RetiredDenyTest(InstallerTestBase):
 
         merged = json.loads((self.target / "settings.json").read_text(encoding="utf-8"))
         self.assertEqual(merged["permissions"]["deny"],
-                         ["Bash(rm -rf /*)", "Bash(git *--no-veri*)", "Bash(git commit -n*)"])
+                         ["Bash(rm -rf /*)", *json.loads(
+                             (_REPO_ROOT / "settings-fragment.json").read_text(encoding="utf-8"))["permissions"]["deny"]])
 
 
 class ProjectOwnedPrBasesFileTest(InstallerTestBase):

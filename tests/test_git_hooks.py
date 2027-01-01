@@ -537,6 +537,12 @@ class SkippingTheChecksTest(GuardTestBase):
                 self.assertNotIn(token, r.stdout + r.stderr)
                 self.assertEqual(self.rev(), before)
 
+    def test_a_branch_named_like_gits_state_file_does_not_switch_the_secret_check_off(self):
+        self.ok("switch", "-q", "feature")
+        self.ok("branch", "CHERRY_PICK_HEAD")
+        (self.repo / "base").write_text(fake_secrets()["github"] + "\n")
+        self.assertBlocked(self.git("commit", "-anm", "x", claude="1"))
+
     def test_ordinary_commits_still_pass(self):
         self.ok("switch", "-q", "feature")
         for i, args in enumerate((("-m", "fix -n option"), ("-m", "explain -an and --no-verify"), ("-m", "x", "-n"),
@@ -563,7 +569,9 @@ class SkippingTheChecksTest(GuardTestBase):
         before = self.rev()
         for args in (("cherry-pick", "feature"), ("revert", "--no-edit", "HEAD")):
             with self.subTest(op=args[0]):
-                self.assertBlocked(self.git(*args, claude="1"), hook="prepare-commit-msg")
+                r = self.git(*args, claude="1")
+                self.assertBlocked(r, hook="prepare-commit-msg")
+                self.assertIn("--abort", r.stderr)  # git refuses `switch` while it is in progress
                 self.assertEqual(self.rev(), before)
                 self.ok("reset", "-q", "--hard")
 
@@ -831,6 +839,32 @@ class SecretCheckTest(GuardTestBase):
         self.ok("commit", "-q", "-m", "by a person")
         self.ok("switch", "-q", "feature")
         self.assertAllowed(self.git("merge", "-q", "--no-ff", "-m", "mm", "side", claude="1"))
+
+    def _human_commit(self, branch, start, name, text):
+        self.ok("switch", "-q", "-C", branch, start)
+        self.stage(name, text)
+        self.ok("commit", "-q", "-m", branch)
+
+    def test_a_clean_merge_of_a_secret_file_changed_on_both_sides_is_not_checked(self):
+        lines = [f"line {i}\n" for i in range(20)]
+        self._human_commit("base2", "main", "prod.env", "".join(lines))
+        self._human_commit("ours", "base2", "prod.env", "".join(["A\n", *lines[1:]]))
+        self._human_commit("theirs", "base2", "prod.env", "".join([*lines[:-1], "B\n"]))
+        self.ok("switch", "-q", "ours")
+        self.assertAllowed(self.git("merge", "-q", "-m", "mm", "theirs", claude="1"))
+
+    def test_an_octopus_merge_is_not_checked(self):
+        self._human_commit("one", "main", "one.txt", "1\n")
+        self._human_commit("two", "main", ".env", self.token + "\n")
+        self.ok("switch", "-q", "feature")
+        self.assertAllowed(self.git("merge", "-q", "-m", "mm", "one", "two", claude="1"))
+
+    def test_a_secret_added_to_a_stopped_merge_is_blocked_even_with_n(self):
+        self._human_commit("side", "main", "one.txt", "1\n")
+        self.ok("switch", "-q", "feature")
+        self.ok("merge", "-q", "--no-ff", "--no-commit", "side", claude="1")
+        self.stage("new.txt", self.token + "\n")
+        self.assertSecretBlocked(self.try_commit("-n"), "new.txt", self.token)
 
     def test_diff_settings_do_not_hide_a_secret(self):
         for key, value in (("color.ui", "always"), ("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true")):

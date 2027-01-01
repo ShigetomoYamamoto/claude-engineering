@@ -49,6 +49,7 @@ block() { # $1 = the branch or ref that must not be updated
 [claudeguard] 保護ブランチの更新を止めました ($hook): $1
 理由: AI エージェントが保護ブランチを直接更新するのを防ぐため (CLAUDECODE=1 のときだけ有効)。
 対処: 作業ブランチを作成し (例: git switch -c <prefix>/<summary>_YYYYMMDD)、そこで作業して PR 経由で取り込んでください。
+      マージや cherry-pick の途中なら、先に取り消します (例: git merge --abort、git cherry-pick --abort)。
 EOF
   exit 1
 }
@@ -106,13 +107,14 @@ EOF
 }
 
 replaying() { # cherry-pick or rebase: the commit exists already, so what it contains is not new
-  git rev-parse --verify --quiet CHERRY_PICK_HEAD >/dev/null 2>&1 || [ -d "$(git rev-parse --git-path rebase-merge 2>/dev/null)" ]
+  [ -f "$(git rev-parse --git-path CHERRY_PICK_HEAD 2>/dev/null)" ] || [ -d "$(git rev-parse --git-path rebase-merge 2>/dev/null)" ]
 }
 
 case $hook in
   pre-commit) check_branch; check_secrets ;;
   pre-merge-commit) check_branch ;;
-  prepare-commit-msg) check_branch; replaying || check_secrets ;;
+  prepare-commit-msg) # `git merge` itself passes MERGE_MSG: what it brings in is committed already
+    check_branch; [ "${1##*/}" = MERGE_MSG ] || replaying || check_secrets ;;
   pre-push) # stdin: "<local ref> <local sha> <remote ref> <remote sha>" per line
     load_patterns
     while read -r _ _ rref _; do
