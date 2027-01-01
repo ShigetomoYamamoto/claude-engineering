@@ -5,22 +5,15 @@
       "Bash(git diff *)",
       "Bash(git log *)",
       "Bash(git show *)",
-      "Bash(git branch *)",
       "Bash(git rev-parse *)",
       "Bash(git ls-files *)",
       "Bash(git add *)",
       "Bash(git commit *)",
-      "Bash(git checkout *)",
-      "Bash(git switch *)",
-      "Bash(git restore *)",
-      "Bash(git worktree *)",
       "Bash(git fetch)",
       "Bash(git fetch origin *)",
       "Bash(git pull)",
       "Bash(git pull origin *)",
       "Bash(git push)",
-      "Bash(git push origin *)",
-      "Bash(git push -u origin *)",
       "Bash(gh pr create *)",
       "Bash(gh pr view *)",
       "Bash(gh pr checks *)",
@@ -31,26 +24,18 @@
       "Bash(gh run watch *)",
       "Bash(gh run view *)",
       "Bash(gh run list *)"
-    ]
-  },
-  "hooks": {
-    "PreToolUse": [
-      { "matcher": "Edit|Write|MultiEdit", "hooks": [ { "type": "command", "command": "PATH=/opt/homebrew/bin:/usr/bin:$PATH python3 __TARGET__/hooks/protected-branch-edit-guard.py" } ] },
-      { "matcher": "Bash", "hooks": [
-        { "type": "command", "command": "PATH=/opt/homebrew/bin:/usr/bin:$PATH python3 __TARGET__/hooks/git-destructive-blocker.py" },
-        { "type": "command", "command": "PATH=/opt/homebrew/bin:/usr/bin:$PATH python3 __TARGET__/hooks/pr-base-checker.py" },
-        { "type": "command", "command": "PATH=/opt/homebrew/bin:/usr/bin:$PATH python3 __TARGET__/hooks/commit-msg-convention.py" }
-      ] }
+    ],
+    "ask": [
+      "Bash(gh pr merge *)"
+    ],
+    "deny": [
+      "Bash(git *--no-veri*)",
+      "Bash(git commit -n*)"
     ]
   },
   "enabledPlugins": {
-    "github@claude-plugins-official": true,
     "commit-commands@claude-plugins-official": true,
-    "pr-review-toolkit@claude-plugins-official": true,
     "security-guidance@claude-plugins-official": true,
     "frontend-design@claude-plugins-official": true
-  },
-  "extraKnownMarketplaces": {
-    "claude-code-plugins": { "source": { "source": "github", "repo": "anthropics/claude-code" } }
   }
 }

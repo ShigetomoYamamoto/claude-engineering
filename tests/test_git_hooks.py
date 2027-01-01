@@ -23,7 +23,7 @@ from pathlib import Path
 from unittest import mock
 
 GUARD = Path(__file__).resolve().parent.parent / "git-hooks" / "guard.sh"
-HOOK_NAMES = ("pre-commit", "pre-merge-commit", "pre-push")
+HOOK_NAMES = ("pre-commit", "pre-merge-commit", "prepare-commit-msg", "pre-push")
 MARK = "[claudeguard]"
 
 
@@ -446,8 +446,6 @@ class DocumentedGapsTest(GuardTestBase):
         self.ok("push", "-q", "origin", "feature:refs/heads/feat-x")  # a remote branch for `fetch origin feat-x:main`
         g = lambda *a: (lambda: self.git(*a, claude="1"))  # noqa: E731
         cases = [  # (label, prepare, run); prepare keys: extra_commit, off_main (feature checked out), tmp_branch
-            ("cherry-pick", {}, g("cherry-pick", sha_f)),
-            ("revert", {"extra_commit": True}, g("revert", "--no-edit", "HEAD")),
             ("rebase (replays a commit)", {"extra_commit": True}, g("rebase", "feature")),
             ("reset --hard", {}, g("reset", "-q", "--hard", "feature")),
             ("update-ref", {}, g("update-ref", "refs/heads/main", sha_f)),
@@ -482,9 +480,8 @@ class DocumentedGapsTest(GuardTestBase):
         self.assertEqual(self.remote_rev("main"), self.rev("feature"))
 
     def test_known_bypasses_are_not_stopped(self):
-        """Why the Claude-side PreToolUse hook blocks these command strings (best-effort)."""
+        """git runs no hook for these. The settings' permissions.deny refuses only some of them."""
         cases = {
-            "--no-verify": ("commit", "-q", "--no-verify", "-m", "nv"),
             "-c core.hooksPath": ("-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "hp"),
         }
         for label, args in cases.items():
@@ -496,13 +493,371 @@ class DocumentedGapsTest(GuardTestBase):
                 self.assertNotEqual(self.rev(), before)
         self.assertAllowed(self.git("push", "-q", "--no-verify", "origin", "main", claude="1"))
         self.assertEqual(self.remote_rev("main"), self.rev("main"))
-        # deleting the hook file, and unsetting/changing CLAUDECODE, switch the guard off as well
-        (self.repo / ".git" / "hooks" / "pre-commit").unlink()
+        # deleting the hook files, and unsetting/changing CLAUDECODE, switch the guard off as well
+        for name in ("pre-commit", "prepare-commit-msg"):
+            (self.repo / ".git" / "hooks" / name).unlink()
         self.assertAllowed(self.commit("nohook", "1"))
         self.install_hooks(self.repo)
         self.assertAllowed(self.commit("noenv", None))
         self.ok("config", "claudeguard.protectedBranches", "")  # an agent could even empty the override
         self.assertAllowed(self.commit("noprotect", "1"))
+
+
+# Every way to write "skip the checks" that git accepts, also where permissions.deny cannot see it.
+SKIP_SPELLINGS = (
+    ("-n", "-m", "x"), ("-m", "x", "-n"), ("-an", "-m", "x"), ("-anm", "x"), ("-nam", "x"), ("-qnm", "x"),
+    ("-m", "x", "--no-verify"), ("-m", "x", "--no-verif"),
+)
+
+
+class SkippingTheChecksTest(GuardTestBase):
+    """`-n` / `--no-verify` skip pre-commit and pre-merge-commit, but not prepare-commit-msg."""
+
+    def test_no_spelling_commits_to_a_protected_branch(self):
+        (self.repo / "base").write_text("changed\n")
+        self.ok("add", "base")
+        before = self.rev()
+        for args in (*SKIP_SPELLINGS, ("-n", "--amend", "--no-edit")):
+            with self.subTest(args=args):
+                self.assertBlocked(self.git("commit", *args, claude="1"), hook="prepare-commit-msg")
+                self.assertEqual(self.rev(), before)
+        self.assertBlocked(self.git("-C", str(self.repo), "commit", "-m", "x", "-n", claude="1", cwd=self.root))
+
+    def test_no_spelling_commits_a_secret(self):
+        self.ok("switch", "-q", "feature")
+        token = fake_secrets()["github"]
+        (self.repo / "base").write_text(token + "\n")
+        before = self.rev()
+        for args in (*SKIP_SPELLINGS, ("-n", "-m", "x", "base")):
+            with self.subTest(args=args):
+                self.ok("add", "base")
+                r = self.git("commit", *args, claude="1")
+                self.assertBlocked(r)
+                self.assertIn("秘密", r.stderr)
+                self.assertNotIn(token, r.stdout + r.stderr)
+                self.assertEqual(self.rev(), before)
+
+    def test_ordinary_commits_still_pass(self):
+        self.ok("switch", "-q", "feature")
+        for i, args in enumerate((("-m", "fix -n option"), ("-m", "explain -an and --no-verify"), ("-m", "x", "-n"),
+                                  ("-am", "x"), ("--amend", "--no-edit"))):
+            with self.subTest(args=args):
+                (self.repo / "base").write_text(f"{i}\n")
+                self.ok("add", "base")
+                before = self.rev()
+                self.assertAllowed(self.git("commit", *args, claude="1"))
+                self.assertNotEqual(self.rev(), before)
+
+    def test_a_person_can_still_skip(self):
+        self.assertAllowed(self.commit("h", None, "-n"))
+
+    def test_merge_with_no_verify_on_main_is_blocked(self):
+        self.commit("m1")
+        before = self.rev()
+        self.assertBlocked(self.git("merge", "-q", "--no-ff", "--no-verify", "-m", "mm", "feature", claude="1"),
+                           hook="prepare-commit-msg")
+        self.assertEqual(self.rev(), before)
+
+    def test_cherry_pick_and_revert_on_main_are_blocked(self):
+        self.commit("m1")
+        before = self.rev()
+        for args in (("cherry-pick", "feature"), ("revert", "--no-edit", "HEAD")):
+            with self.subTest(op=args[0]):
+                self.assertBlocked(self.git(*args, claude="1"), hook="prepare-commit-msg")
+                self.assertEqual(self.rev(), before)
+                self.ok("reset", "-q", "--hard")
+
+    def test_moving_existing_commits_on_a_work_branch_is_not_checked_for_secrets(self):
+        """cherry-pick and rebase copy commits that already exist: a secret a person committed must not stop them."""
+        self.commit("m1")
+        self.ok("switch", "-q", "-c", "side", "feature")
+        (self.repo / "conf.txt").write_text(fake_secrets()["github"] + "\n")
+        self.ok("add", "conf.txt")
+        self.ok("commit", "-q", "-m", "by a person")
+        self.ok("switch", "-q", "feature")
+        self.assertAllowed(self.git("cherry-pick", "side", claude="1"))
+        self.ok("switch", "-q", "side")
+        self.assertAllowed(self.git("rebase", "-q", "main", claude="1"))
+        self.assertEqual(self.ok("log", "--format=%s", "main..side").split("\n"), ["by a person", "f1"])
+
+
+def fake_secrets() -> dict:
+    """One fake value per family the guard knows. Built at runtime, so no realistic key is stored in the repo."""
+    a = "a1B2" * 12
+    return {
+        "openai": "sk-" + a[:24],
+        "anthropic": "sk-" + "ant-" + "api03-" + a[:24],
+        "openai-project": "sk-" + "proj-" + a[:12] + "_" + a[:12],
+        "stripe": "sk_" + "live_" + a[:20],
+        "github": "gh" + "p_" + a[:36],
+        "github-fine": "github_" + "pat_" + a[:30],
+        "gitlab": "gl" + "pat-" + a[:20],
+        "npm": "npm" + "_" + a[:36],
+        "aws": "AK" + "IA" + "ABCD1234" * 2,
+        "google": "AI" + "za" + a[:35],
+        "slack": "xo" + "xb-" + "1234567890-" + a[:12],
+        "jwt": "ey" + "J" + a[:12] + ".ey" + "J" + a[:12] + "." + a[:12],
+        "private-key": "-" * 5 + "BEGIN RSA " + "PRIVATE KEY" + "-" * 5,
+        "npm-auth": "//registry.example.invalid/:_auth" + "Token=" + a[:20],
+        "assignment": "API_" + 'KEY = "' + a[:16] + '"',
+        "json-password": '"PASS' + 'WORD": "' + a[:16] + '"',
+    }
+
+
+class SecretCheckTest(GuardTestBase):
+    """pre-commit with CLAUDECODE=1 stops a commit that adds a secret, on any branch."""
+
+    SECRET_MARK = "秘密"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.ok("switch", "-q", "feature")
+        self.token = fake_secrets()["github"]
+
+    def write(self, name, text="x\n", repo=None):
+        path = Path(repo or self.repo) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def stage(self, name, text="x\n", repo=None):
+        self.write(name, text, repo)
+        self.ok("add", "-f", "--", name, cwd=repo)
+
+    def try_commit(self, *args, cwd=None, claude="1"):
+        return self.git("commit", "-q", "-m", "c", *args, claude=claude, cwd=cwd)
+
+    def assertSecretBlocked(self, r, name, value=None):
+        self.assertBlocked(r)
+        self.assertIn(self.SECRET_MARK, r.stderr)
+        self.assertIn(name, r.stderr)
+        if value:
+            self.assertNotIn(value, r.stdout + r.stderr)
+
+    def reset_work(self):
+        self.ok("reset", "-q", "--hard")
+        self.ok("clean", "-q", "-fdx")
+
+    def test_secret_file_names_are_blocked(self):
+        names = (".env", ".env.local", "app.env", "server.key", "id_rsa", "credentials.json", "secrets.yaml",
+                 ".ENV", "SERVER.KEY", "Secrets.YAML", "sub/dir/.env", "秘密.env", "my app.env",
+                 ".env.production", ".env.development.local", ".dev.vars", ".dev.vars.production",
+                 "private-key.json", "gcp-prod-key.json", "my_secret_key.json", "api-key.json", "service-key.json")
+        for name in names:
+            with self.subTest(name=name):
+                self.stage(name)
+                before = self.rev()
+                self.assertSecretBlocked(self.try_commit(), name)
+                self.assertEqual(self.rev(), before)
+                self.reset_work()
+
+    def test_every_value_family_is_blocked_at_line_start_and_inside_a_line(self):
+        for family, value in fake_secrets().items():
+            for where, text in (("start", f"{value}\n"), ("inside", f"  x: {value}\n")):
+                with self.subTest(family=family, where=where):
+                    self.stage("conf.txt", text)
+                    r = self.try_commit()
+                    self.assertSecretBlocked(r, "conf.txt", value)
+                    self.assertNotIn(value[-16:], r.stdout + r.stderr)
+                    self.reset_work()
+
+    def test_only_the_files_that_add_a_value_are_named(self):
+        self.stage("clean.txt")
+        self.stage("one.txt", self.token + "\n")
+        self.stage("日本 語.txt", self.token + "\n")
+        r = self.try_commit()
+        self.assertSecretBlocked(r, "one.txt", self.token)
+        self.assertIn("日本 語.txt", r.stderr)
+        self.assertNotIn("clean.txt", r.stderr)
+
+    def test_commit_all_and_commit_path_are_checked(self):
+        self.stage("tracked.txt")
+        self.ok("commit", "-q", "-m", "t")
+        self.write("tracked.txt", self.token + "\n")
+        for args in (("-a",), ("tracked.txt",)):
+            with self.subTest(args=args):
+                self.assertSecretBlocked(self.try_commit(*args), "tracked.txt", self.token)
+
+    def test_amend_and_rename_are_checked(self):
+        self.stage("a.txt", self.token + "\n")
+        self.assertSecretBlocked(self.try_commit("--amend"), "a.txt", self.token)
+        self.reset_work()
+        self.ok("mv", "f1", ".env")
+        self.assertSecretBlocked(self.try_commit(), ".env")
+
+    def test_first_commit_and_detached_head_are_checked(self):
+        fresh = self.root / "fresh-secret"
+        fresh.mkdir()
+        self.ok("init", "-q", "-b", "main", cwd=fresh)
+        self.install_hooks(fresh)
+        self.stage(".env", repo=fresh)
+        self.assertSecretBlocked(self.try_commit(cwd=fresh), ".env")
+        self.ok("switch", "-q", "--detach", "main")
+        self.stage(".env")
+        self.assertSecretBlocked(self.try_commit(), ".env")
+
+    def test_ordinary_files_and_words_are_allowed(self):
+        tail = "a1B2" * 8
+        files = {
+            ".env.example": "API_KEY=\n", ".env.sample": "X=1\n", "secrets.py": "import os\n",
+            "credentials.ts": "export {}\n", "environment.ts": "export {}\n",
+            ".npmrc": "//registry.example.invalid/:_auth" + "Token=${NPM_TOKEN}\n",
+            "words.txt": f"task-{tail}\nsee risk-{tail}\nsk-loading-spinner-container\n",
+            "style.css": ".sk-loading-spinner-container { color: red }\n",
+            "routes.ts": "RESET_PASSWORD: '/api/v1/reset-password'\nRESET_PASSWORD = 'http://localhost:3000/reset'\n"
+                         "VERIFY_SECRET: '/auth/2fa/verify'\n",
+        }
+        for name, text in files.items():
+            self.stage(name, text)
+        self.assertAllowed(self.try_commit())
+
+    def test_names_that_projects_commit_are_allowed_but_their_values_are_checked(self):
+        names = (".env.development", ".env.test", ".env.d.ts", "en-key.json", "keys/sort-key.json", "src/api/en-key.json", "services/i18n/sort-key.json",
+                 ".dev.vars.example", "cert.pem")
+        for name in names:
+            self.stage(name, "-" * 5 + "BEGIN CERTIFICATE" + "-" * 5 + "\n" if name.endswith(".pem") else "x\n")
+        self.assertAllowed(self.try_commit())
+        for name in (".env.development", ".env.test", "env.d.ts", "en-key.json"):
+            with self.subTest(name=name):
+                self.stage(name, self.token + "\n")
+                self.assertSecretBlocked(self.try_commit(), name, self.token)
+                self.reset_work()
+
+    def test_a_private_key_pem_is_blocked_by_its_content(self):
+        value = fake_secrets()["private-key"]
+        self.stage("server.pem", value + "\n")
+        self.assertSecretBlocked(self.try_commit(), "server.pem", value)
+
+    def test_ordinary_password_and_key_settings_are_allowed(self):
+        lines = (
+            "FORGOT_PASSWORD: '/forgot-password'", "RESET_PASSWORD: '/reset-password'",
+            "CHANGE_PASSWORD = 'user/changePassword'", "INVALID_PASSWORD: 'auth/wrong-password'",
+            "PASSWORD: 'パスワードを入力してください'", 'PASSWORD: "パスワード1234567890"',
+            'API_KEY="your-api-key-here"', 'SECRET = "short1"',
+        )
+        self.stage("routes.ts", "\n".join(lines) + "\n")
+        self.stage(".env.example", 'API_KEY="your-api-key-here"\n')
+        self.assertAllowed(self.try_commit())
+
+    def test_an_assignment_with_a_digit_is_still_blocked_and_named(self):
+        value = "Zq" + "9-fake/" * 2
+        self.stage("routes.ts", "RESET_PASSWORD: '/reset-password'\n")  # the same words, no digit
+        self.stage("conf.ts", "const DB_PASSWORD = '" + value + "'\n")
+        self.stage("two.ts", "a = { PASSWORD: 'auth/wrong-password', SECRET_KEY: '" + value + "' }\n")
+        r = self.try_commit()
+        self.assertSecretBlocked(r, "conf.ts", value)
+        self.assertIn("two.ts", r.stderr)
+        self.assertNotIn("routes.ts", r.stderr)
+
+    def test_a_route_does_not_hide_a_secret_beside_it(self):
+        value = "Zq" + "9-fake/" * 2
+        shape = fake_secrets()["aws"]
+        self.stage("same-line.ts", "a = { RESET_PASSWORD: '/api/v1/reset-password', id: '" + shape + "' }\n")
+        self.stage("next-line.ts", "RESET_PASSWORD = 'https://example.invalid/v1/reset'\nDB_PASSWORD = '" + value + "'\n")
+        r = self.try_commit()
+        self.assertSecretBlocked(r, "same-line.ts", shape)
+        self.assertIn("next-line.ts", r.stderr)
+        self.assertNotIn(value, r.stderr)
+
+    def _conflicted_merge(self):
+        """main (committed by a person) has a secret file and a secret value; feature conflicts with it in f.txt."""
+        self.ok("switch", "-q", "main")
+        self.stage(".env")
+        self.stage("conf.txt", self.token + "\n")
+        self.stage("f.txt", "main\n")
+        self.ok("commit", "-q", "-m", "by a person")
+        self.ok("switch", "-q", "feature")
+        self.stage("f.txt", "feature\n")
+        self.ok("commit", "-q", "-m", "f")
+        self.assertNotEqual(self.git("merge", "main", claude="1").returncode, 0)  # conflict
+        self.stage("f.txt", "resolved\n")
+
+    def test_finishing_a_conflicted_merge_ignores_what_the_other_branch_has(self):
+        self._conflicted_merge()
+        self.assertAllowed(self.try_commit())
+
+    def test_a_secret_added_while_resolving_a_merge_is_blocked(self):
+        added = fake_secrets()["aws"]
+        for name, text, value in (("f.txt", added + "\n", added), ("new.key", "x\n", None)):
+            with self.subTest(name=name):
+                self.make_world("merge-" + name.replace(".", "-"))
+                self.ok("switch", "-q", "feature")
+                self._conflicted_merge()
+                self.stage(name, text)
+                r = self.try_commit()
+                self.assertSecretBlocked(r, name, value)
+                self.assertNotIn(".env", r.stderr)
+                self.assertNotIn("conf.txt", r.stderr)
+
+    def test_deleting_and_untouched_secrets_are_allowed(self):
+        self.stage(".env")
+        self.stage("conf.txt", f"one\n{self.token}\ntwo\n")
+        self.ok("commit", "-q", "-m", "by a person")
+        self.ok("rm", "-q", ".env")
+        self.assertAllowed(self.try_commit())
+        self.stage("conf.txt", f"one\n{self.token}\ntwo\nthree\n")
+        self.assertAllowed(self.try_commit())  # the secret is elsewhere in the same file
+        self.stage("conf.txt", "one\ntwo\nthree\n")
+        self.assertAllowed(self.try_commit())  # removing the line
+        self.write("conf.txt", self.token + "\n")  # not staged
+        self.stage("other.txt")
+        self.assertAllowed(self.try_commit())
+
+    def test_a_person_is_not_affected(self):
+        self.stage(".env", self.token + "\n")
+        self.assertAllowed(self.try_commit(claude=None))
+
+    def test_protected_branch_message_comes_first(self):
+        self.ok("switch", "-q", "main")
+        self.stage(".env")
+        r = self.try_commit()
+        self.assertBlocked(r, hook="pre-commit")
+        self.assertIn("保護ブランチの更新を止めました", r.stderr)
+        self.assertNotIn(self.SECRET_MARK, r.stderr)
+
+    def test_disabling_branch_protection_keeps_the_secret_check(self):
+        self.ok("config", "claudeguard.protectedBranches", "")
+        self.stage(".env")
+        self.assertSecretBlocked(self.try_commit(), ".env")
+
+    def test_the_guard_its_readme_and_these_tests_can_be_committed(self):
+        root = GUARD.parent.parent
+        for i, source in enumerate((GUARD, GUARD.parent / "README.md", root / "tests" / "test_git_hooks.py")):
+            self.stage(f"copy{i}.txt", source.read_text(encoding="utf-8"))
+        self.assertAllowed(self.try_commit())
+
+    def test_merge_commits_are_not_checked(self):
+        self.ok("switch", "-q", "-c", "side", "main")
+        self.stage(".env", self.token + "\n")
+        self.ok("commit", "-q", "-m", "by a person")
+        self.ok("switch", "-q", "feature")
+        self.assertAllowed(self.git("merge", "-q", "--no-ff", "-m", "mm", "side", claude="1"))
+
+    def test_diff_settings_do_not_hide_a_secret(self):
+        for key, value in (("color.ui", "always"), ("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true")):
+            with self.subTest(setting=key):
+                self.ok("config", key, value)
+                self.stage("conf.txt", self.token + "\n")
+                self.assertSecretBlocked(self.try_commit(), "conf.txt", self.token)
+                self.reset_work()
+                self.ok("config", "--unset", key)
+
+    def test_no_program_named_in_config_or_attributes_is_started(self):
+        marker = self.root / "ran"
+        program = self.root / "program"
+        program.write_text(f"#!/bin/sh\necho ran >>'{marker}'\n")
+        program.chmod(0o755)
+        self.stage(".gitattributes", "*.txt diff=evil\n")
+        self.stage("conf.txt", self.token + "\n")
+        for key in ("diff.external", "diff.evil.command", "diff.evil.textconv", "core.pager"):
+            with self.subTest(setting=key):
+                self.ok("config", key, str(program))
+                self.assertSecretBlocked(self.try_commit(), "conf.txt", self.token)
+                self.assertFalse(marker.exists())
+                self.ok("config", "--unset", key)
+        with self.subTest(setting="core.fsmonitor"):  # git itself runs it during a commit: call the hook alone
+            self.ok("config", "core.fsmonitor", str(program))
+            self.assertSecretBlocked(self.run_hook("pre-commit"), "conf.txt", self.token)
+            self.assertFalse(marker.exists())
 
 
 class FailOpenAndShellsTest(GuardTestBase):
@@ -536,6 +891,16 @@ class FailOpenAndShellsTest(GuardTestBase):
                 self.assertIn("警告", r.stderr)
                 self.assertIn(f"({failing})", r.stderr)
                 self.assertNotIn("保護ブランチの更新を止めました", r.stderr)
+        # the secret check's `git diff` has options before it, so the shim looks at every argument
+        self.ok("switch", "-q", "feature")
+        (self.repo / ".env").write_text("x\n")
+        self.ok("add", "-f", ".env")
+        (shim / "git").write_text(f'#!/bin/sh\nfor a; do [ "$a" = diff ] && exit 128; done\nexec {real_git} "$@"\n')
+        self.assertBlocked(self.run_hook("pre-commit"))
+        r = self.run_hook("pre-commit", path_prefix=shim)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("警告", r.stderr)
+        self.assertIn("(diff)", r.stderr)
 
     def test_invoked_under_the_name_guard_sh_does_nothing(self):
         """The hook kind comes from the file name, so a plain `guard.sh` call is a silent no-op."""
@@ -558,18 +923,28 @@ class FailOpenAndShellsTest(GuardTestBase):
                 for name, stdin, blocked in (
                     ("pre-commit", "", True),  # main is checked out
                     ("pre-merge-commit", "", True),
+                    ("prepare-commit-msg", "", True),
                     ("pre-push", f"refs/heads/feature {sha} refs/heads/main {sha}\n", True),
                     ("pre-push", f"refs/heads/feature {sha} refs/heads/feature {z}\n", False),
                 ):
                     r = subprocess.run([*sh, str(self.repo / ".git" / "hooks" / name)], cwd=str(self.repo), env=env,
                                        input=stdin, capture_output=True, text=True)
                     self.assertEqual(r.returncode != 0, blocked, f"{sh} {name}: {r.stderr}")
+        self.ok("switch", "-q", "feature")  # the secret check, on an unprotected branch
+        for file_name, text, blocked in (("a.txt", "x\n", False), ("a.txt", fake_secrets()["aws"] + "\n", True)):
+            (self.repo / file_name).write_text(text)
+            self.ok("add", file_name)
+            for sh in shells:
+                with self.subTest(shell=sh[0], secret=blocked):
+                    r = subprocess.run([*sh, str(self.repo / ".git" / "hooks" / "pre-commit")], cwd=str(self.repo),
+                                       env={**self.env, "CLAUDECODE": "1"}, capture_output=True, text=True)
+                    self.assertEqual(r.returncode != 0, blocked, f"{sh}: {r.stderr}")
 
     def test_marker_is_on_line_2_and_script_is_short(self):
         lines = GUARD.read_text(encoding="utf-8").splitlines()
         self.assertEqual(lines[0], "#!/bin/sh")
         self.assertEqual(lines[1], "# claude-engineering:guard v1")
-        self.assertLessEqual(len(lines), 70)
+        self.assertLessEqual(len(lines), 127)
         self.assertTrue(os.access(GUARD, os.X_OK))
 
 

@@ -496,51 +496,27 @@ class HookOwnershipMergeTest(InstallerTestBase):
 
 
 class MalformedLiveSettingsTest(InstallerTestBase):
-    """FIX 1: an unparseable live settings.json must never be dropped/overwritten."""
+    """An unparseable live settings.json is never overwritten, and nothing else is written either."""
 
-    def test_malformed_settings_json_left_untouched_and_warns(self):
-        fragment = {"env": {"FOO": "bar"}}
-        _write(self.src / "settings-fragment.json", json.dumps(fragment))
+    def _run(self, dry_run: bool) -> None:
+        _write(self.src / "settings-fragment.json", json.dumps({"env": {"FOO": "bar"}}))
         pack = self.make_pack(settings_fragment="settings-fragment.json")
-
         bad_settings_text = "{not valid json at all"
         _write(self.target / "settings.json", bad_settings_text)
 
         buf = io.StringIO()
         with contextlib.redirect_stderr(buf):
-            code = self.run_cli(pack, "install")
-        self.assertEqual(code, installer.EXIT_OK)
-        self.assertTrue(buf.getvalue().strip(), "expected a warning on stderr")
+            code = self.run_cli(pack, "install", dry_run=dry_run)
+        self.assertEqual(code, installer.EXIT_CONFLICT)
+        self.assertIn("not valid JSON", buf.getvalue())
+        self.assertEqual((self.target / "settings.json").read_text(encoding="utf-8"), bad_settings_text)
+        self.assertEqual([p.name for p in self.target.iterdir()], ["settings.json"])
 
-        # settings.json is byte-for-byte untouched
-        self.assertEqual(
-            (self.target / "settings.json").read_text(encoding="utf-8"), bad_settings_text
-        )
+    def test_malformed_settings_json_aborts_install(self):
+        self._run(dry_run=False)
 
-        # file install still completed
-        self.assertTrue((self.target / "rules" / "a.md").exists())
-        self.assertTrue((self.target / "hooks" / "h.py").exists())
-        manifest_path = self.target / pack.manifest_name
-        self.assertTrue(manifest_path.exists())
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        self.assertEqual(set(manifest["files"].keys()), {"rules/a.md", "hooks/h.py"})
-
-    def test_malformed_settings_json_dry_run_preview_leaves_it_untouched(self):
-        fragment = {"env": {"FOO": "bar"}}
-        _write(self.src / "settings-fragment.json", json.dumps(fragment))
-        pack = self.make_pack(settings_fragment="settings-fragment.json")
-
-        bad_settings_text = "{not valid json at all"
-        _write(self.target / "settings.json", bad_settings_text)
-
-        buf = io.StringIO()
-        with contextlib.redirect_stderr(buf):
-            code = self.run_cli(pack, "install", dry_run=True)
-        self.assertEqual(code, installer.EXIT_OK)
-        self.assertTrue(buf.getvalue().strip(), "expected a warning on stderr")
-        self.assertEqual(
-            (self.target / "settings.json").read_text(encoding="utf-8"), bad_settings_text
-        )
+    def test_malformed_settings_json_dry_run_reports_the_same(self):
+        self._run(dry_run=True)
 
 
 class PermissionsDenyUnionTest(InstallerTestBase):
@@ -659,7 +635,9 @@ class RetiredDenyTest(InstallerTestBase):
         deny = merged["permissions"]["deny"]
         for entry in [*retired, unbalanced]:
             self.assertNotIn(entry, deny)
-        self.assertEqual(deny, ["Bash(rm -rf /*)", "Bash(curl * -o*)"])  # user-added entries stay
+        # user-added entries stay first; the pack's two denies are added after them
+        self.assertEqual(deny, ["Bash(rm -rf /*)", "Bash(curl * -o*)",
+                                "Bash(git *--no-veri*)", "Bash(git commit -n*)"])
         self.assertEqual(len(retired), 15)
 
     def test_update_cli_with_real_fragment_removes_retired_curl_denies(self):
@@ -674,7 +652,8 @@ class RetiredDenyTest(InstallerTestBase):
         self.assertEqual(self.run_cli(pack, "update"), installer.EXIT_OK)
 
         merged = json.loads((self.target / "settings.json").read_text(encoding="utf-8"))
-        self.assertEqual(merged["permissions"]["deny"], ["Bash(rm -rf /*)"])
+        self.assertEqual(merged["permissions"]["deny"],
+                         ["Bash(rm -rf /*)", "Bash(git *--no-veri*)", "Bash(git commit -n*)"])
 
 
 class ProjectOwnedPrBasesFileTest(InstallerTestBase):
@@ -715,8 +694,6 @@ class ProjectOwnedPrBasesFileTest(InstallerTestBase):
         managed = installer.discover_managed_files(install.PACK)
         self.assertNotIn("pr-bases.json", managed)
         self.assertNotIn("pr-bases.json", [Path(r).name for r in managed])
-        # hook は <project>/.claude/hooks/ に入るので、hook の 1 つ上が .claude（= pr-bases.json の場所）
-        self.assertIn("hooks/pr-base-checker.py", managed)
 
 
 class ManifestCorruptWarningTest(InstallerTestBase):
@@ -990,6 +967,594 @@ class ManifestNoAbsolutePathTest(InstallerTestBase):
         self.assertNotIn("target", rewritten)  # the next write drops the absolute paths
         self.assertEqual(installer.main(pack, ["uninstall", "--target", str(self.target)]), installer.EXIT_OK)
         self.assertFalse((self.target / "rules" / "a.md").exists())
+
+
+class SettingsBase(InstallerTestBase):
+    def _fragment(self, data: dict) -> None:
+        _write(self.src / "settings-fragment.json", json.dumps(data))
+
+    def _live(self, data: dict) -> None:
+        _write(self.target / "settings.json", json.dumps(data))
+
+    def _settings(self) -> dict:
+        return json.loads((self.target / "settings.json").read_text(encoding="utf-8"))
+
+
+class PermissionsAskUnionTest(SettingsBase):
+    def test_live_ask_and_fragment_ask_are_unioned_live_first(self):
+        self._fragment({"permissions": {"ask": ["F_ask", "BOTH"]}})
+        # a retired_deny / retired_allow string must not prune `ask`
+        pack = self.make_pack(settings_fragment="settings-fragment.json",
+                              retired_allow=["mine"], retired_deny=["mine"])
+        self._live({"permissions": {"ask": ["mine", "BOTH"]}})
+        self.assertEqual(self.run_cli(pack, "update"), installer.EXIT_OK)
+        self.assertEqual(self._settings()["permissions"]["ask"], ["mine", "BOTH", "F_ask"])
+
+    def test_live_without_ask_gets_the_fragment_ask(self):
+        self._fragment({"permissions": {"ask": ["F_ask"]}})
+        pack = self.make_pack(settings_fragment="settings-fragment.json")
+        self._live({"permissions": {"allow": ["x"]}})
+        self.assertEqual(self.run_cli(pack, "update"), installer.EXIT_OK)
+        self.assertEqual(self._settings()["permissions"]["ask"], ["F_ask"])
+
+
+class RetiredPluginsTest(SettingsBase):
+    LIVE = {"enabledPlugins": {"old-on@m": True, "old-off@m": False, "shipped@m": True, "mine@m": True},
+            "extraKnownMarketplaces": {"m": {"source": {"source": "github", "repo": "x/y"}}}}
+
+    def _pack(self):
+        self._fragment({"enabledPlugins": {"shipped@m": True}})
+        return self.make_pack(settings_fragment="settings-fragment.json",
+                              retired_plugins=["old-on@m", "old-off@m", "shipped@m", "absent@m"])
+
+    def test_only_retired_true_plugins_are_removed(self):
+        pack = self._pack()
+        self._live(self.LIVE)
+        self.assertEqual(self.run_cli(pack, "update"), installer.EXIT_OK)
+        merged = self._settings()
+        self.assertEqual(merged["enabledPlugins"], {"old-off@m": False, "shipped@m": True, "mine@m": True})
+        self.assertEqual(merged["extraKnownMarketplaces"], self.LIVE["extraKnownMarketplaces"])
+
+    def test_dry_run_preview_shows_the_removal_and_writes_nothing(self):
+        pack = self._pack()
+        self._live(self.LIVE)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(self.run_cli(pack, "update", dry_run=True), installer.EXIT_OK)
+        self.assertIn('-    "old-on@m": true', buf.getvalue())
+        self.assertEqual(self._settings(), self.LIVE)
+
+
+class HookOwnershipPathFormsTest(SettingsBase):
+    """A committed settings.json may name our hooks by another clone's absolute path."""
+
+    NEW_CMD = 'python3 "${CLAUDE_PROJECT_DIR}/.claude/hooks/h.py"'
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.target = self.root / "my proj" / ".claude"
+        self.home = self.root / "home"
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self._fragment({"hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": self.NEW_CMD}]}]}})
+        self.pack = self.make_pack(kind="project", settings_fragment="settings-fragment.json")
+
+    def _commands(self) -> list:
+        return [h["command"] for g in self._settings()["hooks"]["PreToolUse"] for h in g["hooks"]]
+
+    def _update_with_live_group(self, commands: list) -> list:
+        self._live({"hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": c} for c in commands]}]}})
+        self.assertEqual(self.run_cli(self.pack, "update"), installer.EXIT_OK)
+        return self._commands()
+
+    def test_old_and_variant_spellings_are_replaced_and_user_hook_kept(self):
+        old = [
+            f"python3 '{self.target.resolve()}/hooks/h.py'",  # same target
+            "python3 /somewhere/else/clone/.claude/hooks/h.py",  # another root
+            'python3 "$CLAUDE_PROJECT_DIR/.claude/hooks/h.py"',
+            'python3 "$CLAUDE_PROJECT_DIR"/.claude/hooks/h.py',
+            'python3 "${CLAUDE_PROJECT_DIR}"/.claude/hooks/h.py',
+        ]
+        for command in old:
+            with self.subTest(command=command):
+                self.assertEqual(self._update_with_live_group([command, "echo mine"]),
+                                 [self.NEW_CMD, "echo mine"])
+
+    def test_removed_hook_known_only_from_the_manifest_is_dropped_for_another_root(self):
+        _write(self.src / "hooks" / "old.py", "old\n")
+        self.assertEqual(self.run_cli(self.pack, "install"), installer.EXIT_OK)
+        (self.src / "hooks" / "old.py").unlink()
+        self._live({"hooks": {"PreToolUse": [
+            {"matcher": "Edit|Write|MultiEdit",
+             "hooks": [{"type": "command", "command": "python3 /else/.claude/hooks/old.py"}]},
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 /else/.claude/hooks/h.py"},
+                                          {"type": "command", "command": "echo mine"}]},
+        ]}})
+        self.assertEqual(self.run_cli(self.pack, "update"), installer.EXIT_OK)
+        self.assertEqual(self._commands(), [self.NEW_CMD, "echo mine"])
+        self.assertEqual({g["matcher"] for g in self._settings()["hooks"]["PreToolUse"]}, {"Bash"})
+
+    def test_second_update_is_byte_identical(self):
+        self._update_with_live_group(["python3 /else/.claude/hooks/h.py", "echo mine"])
+        first = (self.target / "settings.json").read_bytes()
+        self.assertEqual(self.run_cli(self.pack, "update"), installer.EXIT_OK)
+        self.assertEqual((self.target / "settings.json").read_bytes(), first)
+
+    def test_lookalikes_and_users_own_hooks_are_kept(self):
+        kept = [
+            "python3 /x/.claude/hooks/h.py.bak",
+            "python3 /x/my.claude/hooks/h.py",
+            "python3 /x/.claude/hooks/users-own.py",
+            "python3 relative/.claude/hooks/h.py",
+            "python3 ~/.claude/hooks/h.py",
+            f"python3 {self.home}/.claude/hooks/h.py",
+        ]
+        commands = self._update_with_live_group(kept)
+        self.assertEqual(commands, [self.NEW_CMD, *kept])
+
+    def test_global_pack_does_not_claim_other_roots(self):
+        self.pack = self.make_pack(settings_fragment="settings-fragment.json")
+        other = ["python3 /else/.claude/hooks/h.py", 'python3 "$CLAUDE_PROJECT_DIR/.claude/hooks/h.py"']
+        self.assertEqual(self._update_with_live_group(other), [self.NEW_CMD, *other])
+
+
+OLD_HOOKS = ("commit-msg-convention.py", "git-destructive-blocker.py", "pr-base-checker.py",
+             "protected-branch-edit-guard.py")
+
+
+def _command_hook(command: str) -> dict:
+    return {"type": "command", "command": command}
+
+
+def _group(*commands: str) -> dict:
+    return {"matcher": "Bash", "hooks": [_command_hook(c) for c in commands]}
+
+
+class ProjectHomeBase(SettingsBase):
+    """A project-shaped target (with a space) and a HOME of its own."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.target = self.root / "my proj" / ".claude"
+        self.home = self.root / "home"
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_out(self, pack: Pack, action: str, **kwargs) -> str:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            self.assertEqual(self.run_cli(pack, action, **kwargs), installer.EXIT_OK, buf.getvalue())
+        return buf.getvalue()
+
+
+class RealFragmentOwnershipTest(ProjectHomeBase):
+    """The real pack over old wiring: none of ours is left, the user's hooks stay."""
+
+    def _old_wiring(self) -> dict:
+        resolved = self.target.resolve()
+        commands = [f"python3 {form}" for name in OLD_HOOKS for form in (
+            f"'{resolved}/hooks/{name}'",  # __TARGET__ form
+            f"/else/clone/.claude/hooks/{name}",
+            f'"${{CLAUDE_PROJECT_DIR}}/.claude/hooks/{name}"',
+        )]
+        self.kept = [f"python3 {self.home}/.claude/hooks/git-destructive-blocker.py", "echo mine"]
+        return {"hooks": {event: [_group(*commands, *self.kept)] for event in ("PreToolUse", "PostToolUse")}}
+
+    def _check(self) -> None:
+        import install
+        self._live(self._old_wiring())
+
+        def update() -> bytes:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    installer.main(install.PACK, ["update", "--target", str(self.target), "--no-git-hooks"]),
+                    installer.EXIT_OK)
+            return (self.target / "settings.json").read_bytes()
+
+        first = update()
+        self.assertEqual(self._settings()["hooks"],
+                         {event: [_group(*self.kept)] for event in ("PreToolUse", "PostToolUse")})
+        self.assertEqual(update(), first)
+
+    def test_without_a_manifest(self):
+        self._check()
+
+    def test_with_the_manifest_and_files_of_the_old_release(self):
+        import install
+        for name in OLD_HOOKS:
+            _write(self.src / "hooks" / name, "old\n")
+        old = self.make_pack(name=install.PACK.name, kind="project")
+        self.run_out(old, "install")
+        self._check()
+        self.assertFalse((self.target / "hooks").exists())
+
+
+class RetiredHooksTest(ProjectHomeBase):
+    """The pack ships no hooks any more: old entries must not outlive their files."""
+
+    VAR = 'python3 "${CLAUDE_PROJECT_DIR}/.claude/hooks/old.py"'
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._fragment({"permissions": {"allow": ["x"]}})
+        self.pack = self.make_pack(kind="project", settings_fragment="settings-fragment.json",
+                                   managed_paths=["rules"], retired_hooks=["hooks/old.py"])
+
+    def _old_release(self) -> None:
+        """Install a release that shipped and wired hooks/h.py."""
+        _write(self.src / "settings-fragment.json", json.dumps(
+            {"hooks": {"PreToolUse": [_group('python3 "${CLAUDE_PROJECT_DIR}/.claude/hooks/h.py"')]}}))
+        self.run_out(self.make_pack(kind="project", settings_fragment="settings-fragment.json"), "install")
+        self._fragment({"permissions": {"allow": ["x"]}})
+
+    def test_events_and_hooks_key_go_only_when_the_removal_emptied_them(self):
+        self._live({"hooks": {"PreToolUse": [_group(self.VAR)], "PostToolUse": [], "Stop": []}})
+        self.run_out(self.pack, "update")
+        self.assertEqual(self._settings()["hooks"], {"PostToolUse": [], "Stop": []})
+        self._live({"hooks": {"PreToolUse": [_group(self.VAR)]}})
+        self.run_out(self.pack, "update")
+        self.assertNotIn("hooks", self._settings())
+
+    def test_users_empty_or_unrelated_hooks_stay_exactly(self):
+        for hooks in ({}, {"PreToolUse": []}, {"PreToolUse": [{"matcher": "X", "hooks": []}, _group("echo u")]}):
+            with self.subTest(hooks=hooks):
+                self._live({"hooks": hooks})
+                self.run_out(self.pack, "update")
+                self.assertEqual(self._settings()["hooks"], hooks)
+
+    def test_dry_run_lists_the_removal_and_writes_nothing(self):
+        self._live({"hooks": {"PreToolUse": [_group(self.VAR)]}})
+        raw = (self.target / "settings.json").read_bytes()
+        out = self.run_out(self.pack, "update", dry_run=True)
+        self.assertIn("hook entries to remove (1)", out)
+        self.assertEqual((self.target / "settings.json").read_bytes(), raw)
+
+    def test_global_pack_does_not_claim_other_roots(self):
+        pack = self.make_pack(settings_fragment="settings-fragment.json", retired_hooks=["hooks/old.py"])
+        hooks = {"PreToolUse": [_group(self.VAR, "python3 /else/.claude/hooks/old.py")]}
+        self._live({"hooks": hooks})
+        self.run_out(pack, "update")
+        self.assertEqual(self._settings()["hooks"], hooks)
+
+    def test_modified_old_hook_file_stays_but_its_entry_goes(self):
+        self._old_release()
+        _write(self.target / "hooks" / "h.py", "edited\n")
+        out = self.run_out(self.pack, "update")
+        self.assertEqual((self.target / "hooks" / "h.py").read_text(encoding="utf-8"), "edited\n")
+        self.assertNotIn("hooks", self._settings())
+        self.assertIn("hooks/h.py is modified and stays on disk", out)
+
+    def test_uninstall_removes_a_retired_entry_the_manifest_does_not_know(self):
+        self.run_out(self.pack, "install")
+        self._live({"hooks": {"PreToolUse": [_group(self.VAR, "echo u")]}})
+        self.run_out(self.pack, "uninstall")
+        self.assertEqual(self._settings()["hooks"], {"PreToolUse": [_group("echo u")]})
+
+    def test_uninstall_keeps_the_entry_of_a_modified_retired_file_that_stays(self):
+        pack = self.make_pack(kind="project", settings_fragment="settings-fragment.json",
+                              retired_hooks=["hooks/h.py"])
+        self.run_out(pack, "install")
+        _write(self.target / "hooks" / "h.py", "edited\n")
+        hooks = {"PreToolUse": [_group('python3 "${CLAUDE_PROJECT_DIR}/.claude/hooks/h.py"')]}
+        self._live({"hooks": hooks})
+        self.run_out(pack, "uninstall")
+        self.assertEqual(self._settings()["hooks"], hooks)
+
+    def test_uninstall_without_a_manifest_stays_not_installed(self):
+        self._live({"hooks": {"PreToolUse": [_group(self.VAR)]}})
+        raw = (self.target / "settings.json").read_bytes()
+        self.assertIn("not installed", self.run_out(self.pack, "uninstall"))
+        self.assertEqual((self.target / "settings.json").read_bytes(), raw)
+
+
+class UninstallHookEntriesTest(SettingsBase):
+    """uninstall must not leave hook entries that point at files it removed."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.target = self.root / "my proj" / ".claude"
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.root / "home")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        _write(self.src / "hooks" / "k.py", "k\n")
+
+        def group(matcher, name):
+            command = f'python3 "${{CLAUDE_PROJECT_DIR}}/.claude/hooks/{name}"'
+            return {"matcher": matcher, "hooks": [{"type": "command", "command": command}]}
+
+        self._fragment({"hooks": {"PreToolUse": [group("Bash", "h.py")], "PostToolUse": [group("Edit", "k.py")]}})
+        self.pack = self.make_pack(kind="project", settings_fragment="settings-fragment.json")
+        self.assertEqual(self.run_cli(self.pack, "install"), installer.EXIT_OK)
+
+    def _user_settings(self) -> dict:
+        """The installed settings plus the user's own keys and hooks."""
+        s = self._settings()
+        s["env"] = {"A": "1"}
+        s["permissions"] = {"allow": ["mine"]}
+        s["enabledPlugins"] = {"p@m": True}
+        s["hooks"]["PreToolUse"][0]["hooks"].append({"type": "command", "command": "echo in-our-group"})
+        s["hooks"]["PreToolUse"].append({"matcher": "X", "hooks": []})
+        s["hooks"]["Stop"] = [{"hooks": [{"type": "command", "command": "echo stop"}]}]
+        self._live(s)
+        return s
+
+    def _uninstall(self, **kwargs) -> str:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            self.assertEqual(self.run_cli(self.pack, "uninstall", **kwargs), installer.EXIT_OK)
+        return buf.getvalue()
+
+    def _backups(self) -> list:
+        return [p.read_bytes() for p in (self.target / self.pack.backup_root_name).rglob("settings.json")]
+
+    def test_only_our_entries_are_removed_and_settings_is_backed_up(self):
+        before = self._user_settings()
+        raw = (self.target / "settings.json").read_bytes()
+        self._uninstall()
+        expected = dict(before, hooks={
+            "PreToolUse": [
+                {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo in-our-group"}]},
+                {"matcher": "X", "hooks": []},
+            ],
+            "Stop": before["hooks"]["Stop"],
+        })
+        self.assertEqual(self._settings(), expected)
+        self.assertEqual(self._backups(), [raw])
+
+    def test_hooks_key_goes_when_nothing_is_left(self):
+        self._uninstall()
+        self.assertNotIn("hooks", self._settings())
+
+    def test_kept_modified_file_keeps_its_entry_unless_forced(self):
+        _write(self.target / "hooks" / "k.py", "edited\n")
+        self._uninstall()
+        self.assertEqual(list(self._settings()["hooks"]), ["PostToolUse"])
+
+    def test_force_removes_the_modified_file_and_its_entry(self):
+        _write(self.target / "hooks" / "k.py", "edited\n")
+        self._uninstall(force=True)
+        self.assertNotIn("hooks", self._settings())
+
+    def test_already_missing_file_loses_its_entry(self):
+        (self.target / "hooks" / "k.py").unlink()
+        self._uninstall()
+        self.assertNotIn("hooks", self._settings())
+
+    def test_dry_run_names_the_entries_and_writes_nothing(self):
+        raw = (self.target / "settings.json").read_bytes()
+        out = self._uninstall(dry_run=True)
+        self.assertIn(".claude/hooks/h.py", out)
+        self.assertIn(".claude/hooks/k.py", out)
+        self.assertEqual((self.target / "settings.json").read_bytes(), raw)
+        self.assertEqual(self._backups(), [])
+        self.assertTrue((self.target / "hooks" / "h.py").exists())
+
+    def test_invalid_json_aborts_before_anything_is_deleted(self):
+        _write(self.target / "settings.json", "{ nope")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            self.assertEqual(self.run_cli(self.pack, "uninstall"), installer.EXIT_CONFLICT)
+        self.assertIn("not valid JSON", buf.getvalue())
+        self.assertEqual((self.target / "settings.json").read_text(encoding="utf-8"), "{ nope")
+        self.assertTrue((self.target / "hooks" / "h.py").exists())
+        self.assertTrue((self.target / self.pack.manifest_name).exists())
+
+    def test_nothing_owned_means_no_write(self):
+        raw = '{"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "echo x"}]}]}}'
+        _write(self.target / "settings.json", raw)
+        self._uninstall()
+        self.assertEqual((self.target / "settings.json").read_text(encoding="utf-8"), raw)
+        self.assertEqual(self._backups(), [])
+
+    def test_missing_settings_is_not_created(self):
+        (self.target / "settings.json").unlink()
+        self._uninstall()
+        self.assertFalse((self.target / "settings.json").exists())
+
+    def test_settings_is_edited_before_any_hook_file_is_unlinked(self):
+        with mock.patch.object(Path, "unlink", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError), contextlib.redirect_stdout(io.StringIO()):
+                self.run_cli(self.pack, "uninstall")
+        self.assertNotIn("hooks", self._settings())
+
+
+WIRED = 'python3 "${CLAUDE_PROJECT_DIR}/.claude/hooks/h.py"'
+
+
+class RetiringReleaseBase(ProjectHomeBase):
+    """An installed release that wired hooks/h.py, and a new one that retires it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._fragment({"hooks": {"PreToolUse": [_group(WIRED)]}})
+        self.run_out(self.make_pack(kind="project", settings_fragment="settings-fragment.json"), "install")
+        (self.src / "hooks" / "h.py").unlink()
+        _write(self.src / "rules" / "a.md", "rule a v2\n")
+        self._fragment({"permissions": {"allow": ["x"]}})
+        self.pack = self.make_pack(kind="project", settings_fragment="settings-fragment.json",
+                                   retired_hooks=["hooks/h.py"])
+
+    def snapshot(self) -> dict:
+        return {p.relative_to(self.target).as_posix(): p.read_bytes()
+                for p in sorted(self.target.rglob("*")) if p.is_file()}
+
+    def run_code(self, action: str, **kwargs):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            code = self.run_cli(self.pack, action, **kwargs)
+        return code, buf.getvalue()
+
+    def assertAborts(self, **kwargs) -> None:
+        before = self.snapshot()
+        for action in ("update", "uninstall"):
+            for dry_run in (False, True):
+                with self.subTest(action=action, dry_run=dry_run):
+                    code, out = self.run_code(action, dry_run=dry_run, **kwargs)
+                    self.assertEqual(code, installer.EXIT_CONFLICT, out)
+                    self.assertIn("settings.json", out)
+                    self.assertEqual(self.snapshot(), before)
+
+
+class SettingsPreflightTest(RetiringReleaseBase):
+    def _settings_text(self, text: str) -> None:
+        (self.target / "settings.json").write_text(text, encoding="utf-8")
+
+    def test_symlink_to_outside_the_target(self):
+        outside = self.root / "outside.json"
+        shutil.move(self.target / "settings.json", outside)
+        (self.target / "settings.json").symlink_to(outside)
+        before = outside.read_bytes()
+        self.assertAborts()
+        self.assertEqual(outside.read_bytes(), before)
+
+    def test_read_only(self):
+        (self.target / "settings.json").chmod(0o444)
+        self.addCleanup((self.target / "settings.json").chmod, 0o644)
+        self.assertAborts()
+
+    def test_unusable_contents(self):
+        wired = json.dumps({"hooks": {"PreToolUse": [_group(WIRED)]}})
+        for text in (
+            "\ufeff" + wired,
+            "// comment\n" + wired,
+            "[]",
+            '{"hooks": []}',
+            '{"hooks": {"PreToolUse": {"matcher": "Bash"}}}',
+            '{"permissions": []}',
+            '{"permissions": {"allow": "Bash(ls)"}}',
+            '{"permissions": {"deny": [{}]}}',
+            '{"env": ["a"]}',
+            '{"enabledPlugins": "x"}',
+        ):
+            with self.subTest(text=text):
+                self._settings_text(text)
+                self.assertAborts()
+
+    def test_null_values_can_be_merged(self):
+        self._settings_text('{"permissions": null, "hooks": null, "env": null, "model": "m"}')
+        code, out = self.run_code("update")
+        self.assertEqual(code, installer.EXIT_OK, out)
+        self.assertEqual(self._settings()["model"], "m")
+
+    def test_manifest_entry_escaping_the_target(self):
+        (self.root / "my proj" / "evil").write_text("mine\n", encoding="utf-8")
+        path = self.target / self.pack.manifest_name
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["files"]["../evil"] = "0" * 64
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        before = self.snapshot()
+        code, out = self.run_code("update", force=True)
+        self.assertEqual(code, installer.EXIT_CONFLICT, out)
+        self.assertIn("../evil", out)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_failed_uninstall_leaves_the_git_hooks(self):
+        self.pack = self.make_pack(kind="project", git_hooks_source="rules/a.md")
+        self._settings_text("{ nope")
+        with mock.patch.object(installer, "_git_hooks_uninstall") as git_uninstall:
+            self.assertEqual(self.run_code("uninstall")[0], installer.EXIT_CONFLICT)
+        git_uninstall.assert_not_called()
+
+
+class SettingsFirstOrderTest(RetiringReleaseBase):
+    def _assert_repaired(self) -> None:
+        code, out = self.run_code("update")
+        self.assertEqual(code, installer.EXIT_OK, out)
+        self.assertFalse((self.target / "hooks" / "h.py").exists())
+        self.assertEqual((self.target / "rules" / "a.md").read_text(encoding="utf-8"), "rule a v2\n")
+        self.assertNotIn("hooks", self._settings())
+
+    def test_failed_settings_write_removes_and_replaces_nothing(self):
+        _write(self.src / "rules" / "new.md", "new\n")
+        seen = {}
+
+        def boom(*args, **kwargs):
+            seen["new"] = (self.target / "rules" / "new.md").exists()  # additions land before the merge
+            raise OSError("disk full")
+
+        with mock.patch.object(installer, "merge_settings", side_effect=boom):
+            self.assertEqual(self.run_code("update")[0], installer.EXIT_APPLY_ERROR)
+        self.assertTrue(seen["new"])
+        self.assertTrue((self.target / "hooks" / "h.py").exists())
+        self.assertEqual((self.target / "rules" / "a.md").read_text(encoding="utf-8"), "rule a v1\n")
+        self._assert_repaired()
+
+    def test_failure_right_after_the_merge_is_repaired_by_a_rerun(self):
+        with mock.patch.object(Path, "unlink", side_effect=OSError("interrupted")):
+            self.assertEqual(self.run_code("update")[0], installer.EXIT_APPLY_ERROR)
+        self.assertNotIn("hooks", self._settings())  # no entry is left for a file about to go
+        self.assertTrue((self.target / "hooks" / "h.py").exists())
+        self._assert_repaired()
+
+
+class LeftoverHookWarningTest(RetiringReleaseBase):
+    """Hand-written spellings are not removed, but the user is told they will block."""
+
+    BLOCKING = ['cd "$CLAUDE_PROJECT_DIR" && python3 .claude/hooks/h.py',
+                "bash -c 'python3 .claude/hooks/h.py'"]
+
+    def _wire(self, commands) -> None:
+        self._live({"hooks": {"PreToolUse": [_group(*commands)], "PostToolUse": [_group(*commands)]}})
+
+    def test_warns_for_each_remaining_command_also_in_dry_run(self):
+        self._wire(self.BLOCKING)
+        for dry_run in (True, False):
+            code, out = self.run_code("update", dry_run=dry_run)
+            self.assertEqual(code, installer.EXIT_OK, out)
+            for command in self.BLOCKING:
+                for event in ("PreToolUse", "PostToolUse"):
+                    self.assertIn(f"warning: {event} hook will block tool calls", out)
+                self.assertEqual(out.count(f"remove it by hand: {command}"), 2, out)
+        self.assertEqual(self._settings()["hooks"]["PreToolUse"], [_group(*self.BLOCKING)])
+
+    def test_no_warning_for_home_paths_or_lookalikes(self):
+        self._wire(["python3 ~/.claude/hooks/h.py", 'python3 "$HOME"/.claude/hooks/h.py',
+                    "cd x && python3 ${HOME}/.claude/hooks/h.py", f"bash -c 'python3 {self.home}/.claude/hooks/h.py'",
+                    "python3 .claude/hooks/h.py.bak", "python3 my.claude/hooks/h.py"])
+        self.assertNotIn("will block", self.run_code("update")[1])
+
+    def test_no_warning_while_the_file_stays(self):
+        _write(self.target / "hooks" / "h.py", "edited\n")
+        self._wire(self.BLOCKING)
+        self.assertNotIn("will block", self.run_code("update")[1])
+
+
+class PruneRetiredFoldersTest(InstallerTestBase):
+    """Folders of files that left the pack go away, even when no longer in managed_paths."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        for rel in ("commands/c.md", "docs/adr/d.md", "workflows/w.js"):
+            _write(self.src / rel, "x\n")
+        self.old = self.make_pack(managed_paths=["rules", "hooks", "commands", "docs", "workflows"])
+        self.assertEqual(self.run_cli(self.old, "install"), installer.EXIT_OK)
+        _write(self.target / "workflows" / "user.js", "mine\n")
+
+    def _assert_pruned(self) -> None:
+        self.assertFalse((self.target / "commands").exists())
+        self.assertFalse((self.target / "docs").exists())
+        self.assertEqual([p.name for p in (self.target / "workflows").iterdir()], ["user.js"])
+
+    def test_update_prunes_emptied_folders(self):
+        self.assertEqual(self.run_cli(self.make_pack(), "update"), installer.EXIT_OK)
+        self._assert_pruned()
+
+    def test_uninstall_prunes_emptied_folders(self):
+        self.assertEqual(self.run_cli(self.make_pack(), "uninstall"), installer.EXIT_OK)
+        self._assert_pruned()
+
+    def test_bad_manifest_entries_never_prune_outside_target(self):
+        outside = self.root / "evil" / "empty"
+        outside.mkdir(parents=True)
+        installer._prune_empty_dirs(
+            self.make_pack(), self.target,
+            ["../evil/x", f"{self.root}/evil/x", "..", "./a.md", "commands/../../evil/x"])
+        self.assertTrue(outside.is_dir())
+        self.assertTrue(self.target.is_dir())
 
 
 if __name__ == "__main__":

@@ -973,7 +973,7 @@ function renderParts(d, opt) {
   // The box right under the title: what this page is asking, and what each answer leads to.
   const GUIDE = {
     requirements: `${d.title} の要件（何を作るか・何を作らないか）が正しいかを確認します。この内容で設計や実装に進んでよいかを判断してください。`,
-    design: `${d.title} の設計（どう作るか）が正しいかを確認します。この設計で実装の計画に進んでよいかを判断してください。`,
+    design: `${d.title} の設計（どう作るか）が正しいかを確認します。この設計で詳細設計と実装に進んでよいかを判断してください。`,
     plan: `${d.title} の実装計画（どの順で、どのファイルを、どう変えるか）が正しいかを確認します。この計画で実装に進んでよいかを判断してください。`
   };
   const guideText = d.profile === 'consult' ? (d.purpose || '') : GUIDE[d.profile];

@@ -2,12 +2,13 @@
 
 <!--
 Copy this file to `.claude/deploy.md` in the project and fill every <placeholder>.
-`deploy-runner` reads it in Phase 1 and follows it. Keep real secrets OUT of this file.
+The release skill (`.claude/skills/release/cloudflare-workers.md`) reads it and follows it. Keep real secrets OUT of this file.
 Account IDs are not secrets, but do not commit them to a public repository: name a
 `target` instead and keep the ID in `~/.config/claude-deploy/cloudflare.json`.
 -->
 
 - platform: cloudflare-workers-static
+- production_branch: <branch>                # optional; leave it out to use the repository's default branch
 - worker_name: <worker-name>                 # must equal `name` in wrangler.jsonc
 - assets_dir: <assets-dir>                   # must equal `assets.directory` in wrangler.jsonc
 - build_command: <build command, or "none">  # run before deploy; "none" for hand-written static files
@@ -20,8 +21,8 @@ Account IDs are not secrets, but do not commit them to a public repository: name
 ## Smoke checks
 
 Run after deploy against the `*.workers.dev` URL inside the verify window: the first round about 10 s after the
-deploy returns, retried until every check passes, with a hard deadline of 90 s (details: `deploy-runner` agent,
-Cloudflare Workers step 4). Every smoke check and every asset URL must pass in the same round. Write paths in
+deploy returns, retried until every check passes, with a hard deadline of 90 s (details:
+`.claude/skills/release/cloudflare-workers.md`, step 4). Every smoke check and every asset URL must pass in the same round. Write paths in
 canonical form (`/about`, `/docs/`; not `/about.html` or `/docs`): redirects are not followed, so a path that
 redirects never passes. The expected text must also exist in the previous version, because the same smoke checks
 run after an automatic rollback.

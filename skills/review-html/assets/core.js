@@ -25,7 +25,7 @@
     },
     requirements: {
       verdicts: [
-        { value: 'approve', label: 'この内容でよい', explain: 'チャットで最後の確認をしてから、次の段階（設計や実装の計画）に進みます。' },
+        { value: 'approve', label: 'この内容でよい', explain: 'チャットで最後の確認をしてから、次の段階（基本設計）に進みます。' },
         { value: 'revise', label: '直してほしい', explain: 'コメントをもとに要件を直し、もう一度この画面で見せます。' },
         { value: 'rescope', label: '範囲を変える', explain: 'やること・やらないことを見直し、もう一度見せます。' },
         { value: 'abort', label: '中止する', explain: 'チャットで、中止してよいかを確認します。' }
@@ -33,7 +33,7 @@
     },
     design: {
       verdicts: [
-        { value: 'approve', label: 'この設計でよい', explain: 'チャットで最後の確認をしてから、実装の計画に進みます。' },
+        { value: 'approve', label: 'この設計でよい', explain: 'チャットで最後の確認をしてから、詳細設計と実装に進みます。' },
         { value: 'revise', label: '直してほしい', explain: 'コメントをもとに設計を直し、もう一度この画面で見せます。' },
         { value: 'rescope', label: '要件から見直す', explain: '要件の段階に戻って見直し、もう一度見せます。' },
         { value: 'abort', label: '中止する', explain: 'チャットで、中止してよいかを確認します。' }

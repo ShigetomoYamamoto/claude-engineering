@@ -27,10 +27,23 @@ Design summary
   That step runs AFTER the managed copy has been applied; if it hits a conflict
   (foreign hook, core.hooksPath) it returns exit code 3 -- so 3 means "nothing
   was written" for a plan conflict but "applied, except the git hooks" here.
+- Before writing anything, install/update/uninstall check that every path they
+  touch resolves inside the target and that an existing settings.json is a
+  writable JSON object of a shape they can merge; otherwise exit 3, nothing
+  written. install/update add new files, then merge settings.json, then replace
+  and remove, so an interrupted run leaves no hook entry without its script.
 - `settings.json` is never blindly overwritten. Only the fragment's own keys
   are merged in (see `_merge_settings_dict`), a live key is never deleted
   (PreToolUse/PostToolUse swap only this pack's own hooks, ADR-031),
-  and the file is backed up first.
+  and the file is backed up first. The only removals are the entries a pack
+  retired (`retired_allow` / `retired_deny` / `retired_plugins`).
+- A pack that stops shipping hooks lists them in `Pack.retired_hooks`; update
+  removes their entries even when the fragment has no `hooks` at all, and even
+  with no manifest (a clone holding only a committed settings.json).
+- uninstall also takes this pack's own PreToolUse/PostToolUse entries out of
+  `settings.json` (backed up first) for the files that go away: a command naming
+  a missing script exits 2, which blocks every matching tool call. Every other
+  key stays, as does the entry of a locally modified file that is left in place.
 """
 
 from __future__ import annotations
@@ -40,14 +53,15 @@ import hashlib
 import difflib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from pathlib import Path, PurePosixPath
+from typing import Callable, Dict, Iterable, List, Optional
 
 # ---------------------------------------------------------------------------
 # Plan action labels
@@ -83,6 +97,10 @@ class UsageError(Exception):
     """Raised for bad CLI arguments / target resolution problems."""
 
 
+class SettingsError(Exception):
+    """The live settings.json cannot be merged safely."""
+
+
 class BoundaryViolation(Exception):
     """Raised if an operation would write/delete outside the resolved target."""
 
@@ -107,6 +125,12 @@ class Pack:
     # anything else in the user's allow / deny list is untouched.
     retired_allow: List[str] = field(default_factory=list)
     retired_deny: List[str] = field(default_factory=list)
+    # enabledPlugins keys this pack used to ship. `update` removes one only while the live value is
+    # still exactly `true` (a user's `false` stays) and the fragment does not ship it.
+    retired_plugins: List[str] = field(default_factory=list)
+    # Rels of hook files this pack has ever shipped. settings.json entries running them count as
+    # ours for update and uninstall even when no manifest records them.
+    retired_hooks: List[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.kind not in ("global", "project"):
@@ -415,12 +439,23 @@ def apply_plan(
             # else: leave the locally-modified stale file in place, and keep
             # its manifest entry so subsequent runs keep reporting it.
 
-    _prune_empty_dirs(pack, target)
+    _prune_empty_dirs(pack, target, [e.rel for e in entries if e.recorded_hash is not None])
     return backup_used
 
 
-def _prune_empty_dirs(pack: Pack, target: Path) -> None:
-    for name in pack.managed_paths:
+def _prune_empty_dirs(pack: Pack, target: Path, previous_rels: Iterable[str] = ()) -> None:
+    """Remove empty folders under managed_paths and under the top-level folders of
+    `previous_rels` (manifest entries), so a folder the pack no longer ships goes too."""
+    names = list(pack.managed_paths)
+    for rel in previous_rels:
+        parts = PurePosixPath(rel).parts
+        # A bad manifest entry (absolute, "..") must never send rmdir outside target.
+        if len(parts) < 2 or parts[0] in ("/", "..") or parts[0] in names:
+            continue
+        top = target / parts[0]
+        if not top.is_symlink() and target.resolve() in top.resolve().parents:
+            names.append(parts[0])
+    for name in names:
         base = target / name
         if not base.is_dir():
             continue
@@ -455,13 +490,32 @@ _PER_KEY_UNION_KEYS = ("env", "enabledPlugins", "extraKnownMarketplaces")
 # (ADR-031, which narrows the whole-array replacement of ADR-009).
 # A hook is owned when its command runs a file this pack ships now or shipped
 # in the previous manifest (so renamed/removed hooks are still cleaned up).
+# The file may be named as <target>/<rel>, or, for project packs, as
+# ${CLAUDE_PROJECT_DIR}/.claude/<rel> or any absolute .../.claude/<rel> (a
+# settings.json committed from another clone, worktree or machine).
 _FORCE_HOOK_EVENTS = ("PreToolUse", "PostToolUse")
 
 
-def _hook_is_owned(hook: object, owned_paths: Iterable[str]) -> bool:
+def _is_project_spelling(token: str, owned_rels: Iterable[str]) -> bool:
+    """True if `token` (after shlex, so quoting is gone) names a pack file through
+    the project dir variable or through some `.claude` folder's absolute path. The
+    user's own ~/.claude is never claimed (a pack installed there matches by
+    exact path instead)."""
+    for rel in owned_rels:
+        suffix = f"/.claude/{rel}"
+        if token in ("${CLAUDE_PROJECT_DIR}" + suffix, "$CLAUDE_PROJECT_DIR" + suffix):
+            return True
+        path = os.path.expanduser(token)
+        if os.path.isabs(path) and path.endswith(suffix):
+            return not path.startswith(os.path.expanduser("~/.claude/"))
+    return False
+
+
+def _hook_is_owned(hook: object, owned_paths: Iterable[str], owned_rels: Iterable[str] = ()) -> bool:
     """True if `hook` is a command hook with a shell token equal to an owned
-    path. Exact token equality (no substring match). Unparseable or non-command
-    hooks are not owned, so they are kept."""
+    path, or matching `_is_project_spelling` for `owned_rels`. Whole tokens only
+    (no substring match). Unparseable or non-command hooks are not owned, so they
+    are kept."""
     if not isinstance(hook, dict):
         return False
     command = hook.get("command")
@@ -472,17 +526,60 @@ def _hook_is_owned(hook: object, owned_paths: Iterable[str]) -> bool:
     except ValueError:
         return False
     owned = owned_paths if isinstance(owned_paths, (set, frozenset)) else set(owned_paths)
-    return any(os.path.expanduser(t) in owned for t in tokens)
+    return any(os.path.expanduser(t) in owned or _is_project_spelling(t, owned_rels) for t in tokens)
 
 
-def _merge_force_event(live_groups: object, frag_groups: list, owned_paths: Iterable[str]) -> list:
+def _strip_owned_hooks(
+    hooks: dict, events: Iterable[str], owned_paths: Iterable[str], owned_rels: Iterable[str]
+) -> List[str]:
+    """Remove owned hooks from `hooks[event]` (mutates `hooks`, never its lists).
+    A group or event goes only when this removal emptied it; one that was already
+    empty stays. Returns "event: command" for each removed hook."""
+    removed: List[str] = []
+    for event in events:
+        groups = hooks.get(event)
+        if not isinstance(groups, list):
+            continue
+        kept_groups: list = []
+        before = len(removed)
+        for group in groups:
+            if isinstance(group, dict) and isinstance(group.get("hooks"), list):
+                kept = []
+                for hook in group["hooks"]:
+                    if _hook_is_owned(hook, owned_paths, owned_rels):
+                        removed.append(f"{event}: {hook['command']}")
+                    else:
+                        kept.append(hook)
+                if not kept and group["hooks"]:
+                    continue
+                group = {**group, "hooks": kept}
+            kept_groups.append(group)
+        if len(removed) == before:
+            continue
+        if kept_groups:
+            hooks[event] = kept_groups
+        else:
+            del hooks[event]
+    return removed
+
+
+def _print_removed_hooks(removed: List[str]) -> None:
+    if removed:
+        print(f"settings.json hook entries to remove ({len(removed)}):")
+        for line in removed:
+            print(f"  - {line}")
+
+
+def _merge_force_event(
+    live_groups: object, frag_groups: list, owned_paths: Iterable[str], owned_rels: Iterable[str] = ()
+) -> list:
     """Fragment groups first, then the live groups with owned hooks removed
     (groups left empty are dropped; groups equal to a fragment group are
     dropped as duplicates)."""
     remaining: list = []
     for group in live_groups if isinstance(live_groups, list) else []:
         if isinstance(group, dict) and isinstance(group.get("hooks"), list):
-            kept = [h for h in group["hooks"] if not _hook_is_owned(h, owned_paths)]
+            kept = [h for h in group["hooks"] if not _hook_is_owned(h, owned_paths, owned_rels)]
             if not kept:
                 continue
             group = {**group, "hooks": kept}
@@ -498,10 +595,15 @@ def _merge_settings_dict(
     owned_paths: Iterable[str] = frozenset(),
     retired_allow: Iterable[str] = (),
     retired_deny: Iterable[str] = (),
+    retired_plugins: Iterable[str] = (),
+    owned_rels: Iterable[str] = (),
+    removed_hooks: Optional[List[str]] = None,
 ) -> dict:
-    """Merge `fragment` into `live`. Live keys are never deleted. For the
-    forced hook events, only hooks owned by this pack (see `_hook_is_owned`)
-    are replaced; foreign hooks survive (ADR-031)."""
+    """Merge `fragment` into `live`. Live keys are never deleted, apart from the
+    retired entries. For the forced hook events, only hooks owned by this pack (see `_hook_is_owned`)
+    are replaced; foreign hooks survive (ADR-031). For a forced event the
+    fragment no longer has, owned hooks are only removed, and reported through
+    `removed_hooks`."""
     result: dict = {}
     keys = list(dict.fromkeys(list(live.keys()) + list(fragment.keys())))
 
@@ -510,6 +612,10 @@ def _merge_settings_dict(
             live_v = live.get(key) or {}
             frag_v = fragment.get(key) or {}
             result[key] = {**live_v, **frag_v}
+            if key == "enabledPlugins":
+                for name in retired_plugins:
+                    if name not in frag_v and result[key].get(name) is True:
+                        del result[key][name]
 
         elif key == "permissions":
             live_perm = live.get("permissions") or {}
@@ -517,10 +623,10 @@ def _merge_settings_dict(
             merged_perm: dict = {}
             perm_keys = list(dict.fromkeys(list(live_perm.keys()) + list(frag_perm.keys())))
             for pk in perm_keys:
-                if pk in ("allow", "deny"):
+                if pk in ("allow", "deny", "ask"):
                     live_list = list(live_perm.get(pk) or [])
                     frag_list = list(frag_perm.get(pk) or [])
-                    retired = set(retired_allow if pk == "allow" else retired_deny)
+                    retired = set({"allow": retired_allow, "deny": retired_deny}.get(pk, ()))
                     merged_list = [i for i in live_list if i not in retired or i in frag_list]
                     for item in frag_list:
                         if item not in merged_list:
@@ -539,17 +645,102 @@ def _merge_settings_dict(
             for event in _FORCE_HOOK_EVENTS:
                 if event in frag_hooks:
                     merged_hooks[event] = _merge_force_event(
-                        live_hooks.get(event), frag_hooks[event], owned_paths
+                        live_hooks.get(event), frag_hooks[event], owned_paths, owned_rels
                     )
             for event, value in frag_hooks.items():
                 if event not in _FORCE_HOOK_EVENTS and event not in merged_hooks:
                     merged_hooks[event] = value
-            result["hooks"] = merged_hooks
+            stripped = _strip_owned_hooks(
+                merged_hooks, [e for e in _FORCE_HOOK_EVENTS if e not in frag_hooks], owned_paths, owned_rels
+            )
+            if removed_hooks is not None:
+                removed_hooks.extend(stripped)
+            if not frag_hooks and not stripped:
+                result["hooks"] = live["hooks"]  # the user's, exactly as it was
+            elif merged_hooks or not stripped:
+                result["hooks"] = merged_hooks
 
         else:
             result[key] = live[key] if key in live else fragment.get(key)
 
     return result
+
+
+def _read_settings(target: Path) -> dict:
+    """The live settings.json ({} if absent). Raises SettingsError unless it can be
+    merged and written back without losing anything."""
+    path = target / "settings.json"
+    try:
+        path_within_target(target, path)
+    except BoundaryViolation as exc:
+        raise SettingsError(f"settings.json: {exc}") from None
+    if not path.exists():
+        return {}
+    try:
+        live = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:  # ValueError: bad JSON, a BOM, comments, bad encoding
+        raise SettingsError(f"{path} is not valid JSON or cannot be read ({exc})") from None
+    if not os.access(path, os.W_OK):
+        raise SettingsError(f"{path} is not writable")
+
+    def need(value: object, kind: type, name: str) -> None:
+        if value is not None and not isinstance(value, kind):
+            raise SettingsError(f"{path}: {name} must be a JSON {'object' if kind is dict else 'array'}")
+
+    if not isinstance(live, dict):
+        raise SettingsError(f"{path}: the top level must be a JSON object")
+    for key in (*_PER_KEY_UNION_KEYS, "permissions", "hooks"):
+        need(live.get(key), dict, key)
+    for key in ("allow", "deny", "ask"):
+        rules = (live.get("permissions") or {}).get(key)
+        need(rules, list, f"permissions.{key}")
+        if not all(isinstance(r, str) for r in rules or []):
+            raise SettingsError(f"{path}: permissions.{key} must hold strings only")
+    for event in _FORCE_HOOK_EVENTS:
+        need((live.get("hooks") or {}).get(event), list, f"hooks.{event}")
+    return live
+
+
+def _preflight(target: Path, rels: Iterable[str], settings: bool) -> Optional[str]:
+    """Why nothing must be written, or None. `rels` are the paths to write or delete."""
+    for rel in rels:
+        try:
+            path_within_target(target, target / rel)
+        except BoundaryViolation as exc:
+            return f"{rel}: {exc}"
+    if settings:
+        try:
+            _read_settings(target)
+        except SettingsError as exc:
+            return str(exc)
+    return None
+
+
+def _abort(problem: str) -> int:
+    sys.stdout.flush()
+    print(f"\nABORT: {problem}\nNothing was written. Fix it and run again.", file=sys.stderr)
+    return EXIT_CONFLICT
+
+
+def _warn_leftover_hooks(settings: dict, missing_rels: Iterable[str]) -> None:
+    """Warn about commands we do not own (so do not remove) that still name a
+    retired hook script which is not there. The user's ~/.claude is not ours."""
+    home = os.path.expanduser("~")
+    for event in _FORCE_HOOK_EVENTS:
+        for group in (settings.get("hooks") or {}).get(event) or []:
+            hooks = group.get("hooks") if isinstance(group, dict) else None
+            for hook in hooks if isinstance(hooks, list) else []:
+                command = hook.get("command") if isinstance(hook, dict) else None
+                if not isinstance(command, str):
+                    continue
+                text = command
+                for spelling in ("~", "$HOME", "${HOME}", '"$HOME"', '"${HOME}"', home):
+                    text = text.replace(f"{spelling}/.claude/", " ")
+                for rel in missing_rels:
+                    if re.search(rf"(?<![\w.-])\.claude/{re.escape(rel)}(?![\w.-])", text):
+                        print(f"warning: {event} hook will block tool calls (.claude/{rel} does not exist); "
+                              f"remove it by hand: {command}", file=sys.stderr)
+                        break
 
 
 def _load_fragment(fragment_path: Path, target: Path) -> dict:
@@ -565,34 +756,35 @@ def merge_settings(
     owned_paths: Iterable[str] = frozenset(),
     retired_allow: Iterable[str] = (),
     retired_deny: Iterable[str] = (),
+    retired_plugins: Iterable[str] = (),
+    owned_rels: Iterable[str] = (),
+    removed_hooks: Optional[List[str]] = None,
+    on_merged: Optional[Callable[[dict], None]] = None,
 ) -> bool:
     """Merge fragment_path into <target>/settings.json. Returns whether a
     backup of the previous settings.json was written.
 
-    If an existing settings.json is present but not valid JSON, the merge is
-    skipped entirely and the file is left byte-for-byte untouched -- merging
-    against a fragment would otherwise silently drop every live key."""
+    Raises SettingsError, touching nothing, if settings.json cannot be merged
+    (callers preflight this so no file has been replaced or removed by then)."""
     fragment = _load_fragment(fragment_path, target)
+    live = _read_settings(target)
 
     settings_path = path_within_target(target, target / "settings.json")
-    live: dict = {}
     backed_up = False
     if settings_path.exists():
-        try:
-            live = json.loads(settings_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            print(
-                f"warning: existing settings.json at {settings_path} is not "
-                "valid JSON; skipping settings merge (file left untouched).",
-                file=sys.stderr,
-            )
-            return False
         dest = path_within_target(target, backup_dir / "settings.json")
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(settings_path, dest)
         backed_up = True
 
-    merged = _merge_settings_dict(live, fragment, owned_paths=owned_paths, retired_allow=retired_allow, retired_deny=retired_deny)
+    removed = [] if removed_hooks is None else removed_hooks
+    merged = _merge_settings_dict(
+        live, fragment, owned_paths=owned_paths, retired_allow=retired_allow, retired_deny=retired_deny,
+        retired_plugins=retired_plugins, owned_rels=owned_rels, removed_hooks=removed,
+    )
+    _print_removed_hooks(removed)
+    if on_merged:
+        on_merged(merged)
     settings_path.parent.mkdir(parents=True, exist_ok=True)
     settings_path.write_text(
         json.dumps(merged, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
@@ -605,22 +797,21 @@ def _print_settings_dry_run(
     fragment_path: Path, target: Path, owned_paths: Iterable[str] = frozenset(),
     retired_allow: Iterable[str] = (),
     retired_deny: Iterable[str] = (),
+    retired_plugins: Iterable[str] = (),
+    owned_rels: Iterable[str] = (),
+    removed_hooks: Optional[List[str]] = None,
+    on_merged: Optional[Callable[[dict], None]] = None,
 ) -> None:
     fragment = _load_fragment(fragment_path, target)
-    settings_path = target / "settings.json"
-    live = {}
-    if settings_path.exists():
-        try:
-            live = json.loads(settings_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            print(
-                f"warning: existing settings.json at {settings_path} is not "
-                "valid JSON; skipping settings merge preview (file would be "
-                "left untouched).",
-                file=sys.stderr,
-            )
-            return
-    merged = _merge_settings_dict(live, fragment, owned_paths=owned_paths, retired_allow=retired_allow, retired_deny=retired_deny)
+    live = _read_settings(target)
+    removed = [] if removed_hooks is None else removed_hooks
+    merged = _merge_settings_dict(
+        live, fragment, owned_paths=owned_paths, retired_allow=retired_allow, retired_deny=retired_deny,
+        retired_plugins=retired_plugins, owned_rels=owned_rels, removed_hooks=removed,
+    )
+    _print_removed_hooks(removed)
+    if on_merged:
+        on_merged(merged)
     print("=== settings.json merge (dry-run, nothing written) ===")
     print(json.dumps(merged, indent=2, ensure_ascii=False, sort_keys=True))
 
@@ -659,10 +850,10 @@ def _cross_domain_conflict(pack: Pack, target: Path) -> Optional[str]:
 # git hooks (per repository, never global)
 # ---------------------------------------------------------------------------
 
-# `Pack.git_hooks_source` is copied (byte for byte, mode 0755) as these three hooks into <git common dir>/hooks.
+# `Pack.git_hooks_source` is copied (byte for byte, mode 0755) as these four hooks into <git common dir>/hooks.
 # Ours = 2nd line starts with "# <pack.name>:guard" (+ sha256 for freshness). Anything else at those paths, or a
 # set core.hooksPath, is a conflict: never overwritten (not even with --force). git-hooks/ is NOT in managed_paths.
-GIT_HOOK_NAMES = ("pre-commit", "pre-merge-commit", "pre-push")
+GIT_HOOK_NAMES = ("pre-commit", "pre-merge-commit", "prepare-commit-msg", "pre-push")
 FOREIGN = "FOREIGN"
 
 
@@ -680,7 +871,7 @@ def _git(cwd: Path, *args: str) -> Optional[str]:
 
 
 def path_within_git_hooks(hooks_dir: Path, name: str) -> Path:
-    """Boundary guard for the git-hook step: exactly the three managed names, directly inside hooks_dir."""
+    """Boundary guard for the git-hook step: exactly the four managed names, directly inside hooks_dir."""
     if name not in GIT_HOOK_NAMES:
         raise BoundaryViolation(f"refusing to touch git hook {name!r}: only {', '.join(GIT_HOOK_NAMES)} are managed")
     return hooks_dir / name
@@ -811,11 +1002,22 @@ def install_or_update(pack: Pack, target: Path, force: bool, dry_run: bool, git_
     installed = load_manifest(target, pack)
     entries = compute_plan(pack, target, managed, installed)
     # Hooks pointing at these paths are this pack's (ADR-031): what ships now
-    # plus what the previous manifest recorded. Same `target` as __TARGET__.
-    owned_paths = frozenset(
-        str(target / rel) for rel in set(managed) | set((installed or {}).get("files", {}))
-    )
+    # plus what the previous manifest recorded, plus retired hooks. Same `target` as __TARGET__.
+    rels = frozenset(managed) | frozenset((installed or {}).get("files", {})) | frozenset(pack.retired_hooks)
+    owned_paths = frozenset(str(target / rel) for rel in rels)
+    owned_rels = rels if pack.kind == "project" else frozenset()
     _print_plan(pack, target, entries)
+    removed_hooks: List[str] = []
+
+    def _note_kept_hooks() -> None:
+        for e in entries:
+            if e.action == STALE_LOCAL_MODIFIED and not force and any(e.rel in line for line in removed_hooks):
+                print(f"note: {e.rel} is modified and stays on disk; settings.json no longer runs it.")
+
+    def _warn(merged: dict) -> None:
+        gone = {e.rel for e in entries
+                if e.action == REMOVE_STALE or (force and e.action == STALE_LOCAL_MODIFIED)}
+        _warn_leftover_hooks(merged, [r for r in pack.retired_hooks if r in gone or not (target / r).exists()])
 
     blocking = [e for e in entries if e.action in _BLOCKING_ACTIONS]
     if blocking and not force:
@@ -826,11 +1028,27 @@ def install_or_update(pack: Pack, target: Path, force: bool, dry_run: bool, git_
         )
         return EXIT_CONFLICT
 
+    fragment_path = pack.repo_root / pack.settings_fragment if pack.settings_fragment else None
+    if fragment_path and not fragment_path.exists():
+        fragment_path = None
+    changing = (NEW, UPDATE, REMOVE_STALE) + ((*_BLOCKING_ACTIONS, STALE_LOCAL_MODIFIED) if force else ())
+    rels_to_write = [pack.manifest_name, pack.backup_root_name]
+    for e in entries:
+        if e.action in changing:
+            # a symlink being force-replaced is unlinked, not followed: only its folder matters
+            link = e.action in _BLOCKING_ACTIONS and (target / e.rel).is_symlink()
+            rels_to_write.append(os.path.dirname(e.rel) if link else e.rel)
+    problem = _preflight(target, rels_to_write, settings=fragment_path is not None)
+    if problem:
+        return _abort(problem)
+
     if dry_run:
-        if pack.settings_fragment:
-            fragment_path = pack.repo_root / pack.settings_fragment
-            if fragment_path.exists():
-                _print_settings_dry_run(fragment_path, target, owned_paths, pack.retired_allow, pack.retired_deny)
+        if fragment_path:
+            _print_settings_dry_run(
+                fragment_path, target, owned_paths, pack.retired_allow, pack.retired_deny,
+                pack.retired_plugins, owned_rels, removed_hooks, _warn,
+            )
+            _note_kept_hooks()
         code = _git_hooks_step(pack, target, git_hooks, dry_run=True)
         print("\n(dry-run: nothing written)")
         return code
@@ -846,16 +1064,18 @@ def install_or_update(pack: Pack, target: Path, force: bool, dry_run: bool, git_
     backup_used = False
 
     try:
-        files_backed_up = apply_plan(pack, target, entries, managed, force, backup_dir, progress)
-
-        settings_backed_up = False
-        if pack.settings_fragment:
-            fragment_path = pack.repo_root / pack.settings_fragment
-            if fragment_path.exists():
-                settings_backed_up = merge_settings(
-                    fragment_path, target, backup_dir, owned_paths, pack.retired_allow, pack.retired_deny
-                )
-        backup_used = files_backed_up or settings_backed_up
+        # Order matters: additions, then settings.json, then replacements and removals. A failure
+        # at any point leaves every wired hook with its script, and a re-run finishes the job.
+        additions = [e for e in entries if e.action == NEW]
+        apply_plan(pack, target, additions, managed, force, backup_dir, progress)
+        if fragment_path:
+            backup_used = merge_settings(
+                fragment_path, target, backup_dir, owned_paths, pack.retired_allow, pack.retired_deny,
+                pack.retired_plugins, owned_rels, removed_hooks, _warn,
+            )
+            _note_kept_hooks()
+        others = [e for e in entries if e.action != NEW]
+        backup_used = apply_plan(pack, target, others, managed, force, backup_dir, progress) or backup_used
     except BoundaryViolation as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE_ERROR
@@ -895,6 +1115,37 @@ def install_or_update(pack: Pack, target: Path, force: bool, dry_run: bool, git_
 # ---------------------------------------------------------------------------
 # uninstall
 # ---------------------------------------------------------------------------
+
+
+def _remove_hook_entries(
+    pack: Pack, target: Path, gone_rels: Iterable[str], backup_dir: Path, dry_run: bool
+) -> None:
+    """Drop the settings.json hooks that run one of `gone_rels`, and any group or
+    event this empties. Writes (after a backup) only if something was owned."""
+    settings_path = target / "settings.json"
+    if not settings_path.exists():
+        return
+    settings = _read_settings(target)
+    hooks = settings.get("hooks")
+    if not hooks:
+        return
+
+    gone_rels = frozenset(gone_rels)
+    owned_paths = frozenset(str(target / rel) for rel in gone_rels)
+    owned_rels = gone_rels if pack.kind == "project" else frozenset()
+    removed = _strip_owned_hooks(hooks, _FORCE_HOOK_EVENTS, owned_paths, owned_rels)
+    if not removed:
+        return
+
+    _print_removed_hooks(removed)
+    if dry_run:
+        return
+    if not hooks:
+        del settings["hooks"]
+    dest = path_within_target(target, backup_dir / "settings.json")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(settings_path, dest)
+    settings_path.write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def uninstall(pack: Pack, target: Path, force: bool, dry_run: bool) -> int:
@@ -943,13 +1194,23 @@ def uninstall(pack: Pack, target: Path, force: bool, dry_run: bool) -> int:
             for rel in rels:
                 print(f"  - {rel}")
 
-    if dry_run:
-        print("\n(dry-run: nothing written)")
-        return EXIT_OK
-
     ts = _timestamp()
     backup_dir = target / pack.backup_root_name / ts
     left_modified: List[str] = []
+
+    deleting = [e.rel for e in entries if e.action == "REMOVE" or (force and e.action == "LOCAL_MODIFIED")]
+    problem = _preflight(target, [pack.backup_root_name, *deleting], settings=True)
+    if problem:
+        return _abort(problem)
+
+    # Before any unlink, so an interrupted run never leaves entries for missing files.
+    kept = {e.rel for e in entries if e.action == "LOCAL_MODIFIED" and not force}
+    gone = ({e.rel for e in entries} | set(pack.retired_hooks)) - kept
+    _remove_hook_entries(pack, target, gone, backup_dir, dry_run)
+
+    if dry_run:
+        print("\n(dry-run: nothing written)")
+        return EXIT_OK
 
     for e in entries:
         tgt_path = target / e.rel
@@ -963,7 +1224,7 @@ def uninstall(pack: Pack, target: Path, force: bool, dry_run: bool) -> int:
             left_modified.append(e.rel)
         # SKIP_MISSING: nothing to do.
 
-    _prune_empty_dirs(pack, target)
+    _prune_empty_dirs(pack, target, safe_files)
 
     manifest_path = target / pack.manifest_name
     if manifest_path.exists():
@@ -975,8 +1236,8 @@ def uninstall(pack: Pack, target: Path, force: bool, dry_run: bool) -> int:
             + ", ".join(left_modified)
         )
     print(
-        "note: settings.json keys were left untouched on uninstall "
-        "(Claude may depend on live keys at runtime)."
+        "note: in settings.json only this pack's hook entries for removed files are taken out; "
+        "permissions, plugins, env and your own hooks are left as they are."
     )
     print(f"{pack.name}: uninstall complete -> {target}")
     return EXIT_OK
@@ -1093,7 +1354,7 @@ def main(pack: Pack, argv: List[str]) -> int:
         return install_or_update(pack, target, force=args.force, dry_run=args.dry_run, git_hooks=git_hooks)
     if args.action == "uninstall":
         code = uninstall(pack, target, force=args.force, dry_run=args.dry_run)
-        if git_hooks and pack.git_hooks_source:
+        if code == EXIT_OK and git_hooks and pack.git_hooks_source:
             _git_hooks_uninstall(pack, target, args.dry_run)
         return code
     if args.action == "verify":
